@@ -56,6 +56,10 @@ made every side-by-side button pair resolve to whichever was registered first â€
 played the book, "Next" fired Prev. Use `draw_button_at` rather than hand-rolling
 rectangles, so geometry and hit area cannot disagree.
 
+**`DrawRectRound()` takes `(x, y, w, h, color, flags)`, not a radius.** The header leaves the
+arguments unnamed. It draws four 5 px bars and a broken-looking bottom edge; use
+`draw_frame` in `main.c`.
+
 **The player getters crash if no player exists.** `GetPlayerState`, `GetTrackPosition`,
 `GetTrackSize`, `GetCurrentTrack` all kill the app if called before a player is running.
 

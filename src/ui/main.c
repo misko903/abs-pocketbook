@@ -321,6 +321,60 @@ static void add_row(int y, int h, int action)
 }
 
 /*
+ * Outline of a button, with rounded corners.
+ *
+ * Not DrawRectRound(): the SDK header leaves its arguments unnamed, and the
+ * last two are colour and flags, not radius and colour. It has no radius at
+ * all -- it draws four fixed 5 px bars with the bottom one inset, which shows
+ * up as a heavy box with notches in its lower corners. The firmware's own
+ * DrawFrameCertifiedEx() is avoided too, because an app importing a symbol
+ * that some 6.x firmware lacks does not start there.
+ *
+ * Assumes a white background; corner pixels are blended against it.
+ */
+static void draw_frame(int x, int y, int w, int h, int radius)
+{
+    enum { SUB = 4 };                       /* 4x4 samples per corner pixel */
+    int line = screen_w / 300;
+
+    if (line < 2) line = 2;
+    if (radius > w / 2) radius = w / 2;
+    if (radius > h / 2) radius = h / 2;
+    if (radius < line) radius = line;
+
+    FillArea(x + radius, y, w - radius * 2, line, BLACK);
+    FillArea(x + radius, y + h - line, w - radius * 2, line, BLACK);
+    FillArea(x, y + radius, line, h - radius * 2, BLACK);
+    FillArea(x + w - line, y + radius, line, h - radius * 2, BLACK);
+
+    /* Distances are in half-samples, so sample centres stay whole numbers. */
+    int outer = radius * SUB * 2;
+    int inner = (radius - line) * SUB * 2;
+
+    for (int py = 0; py < radius; py++) {
+        for (int px = 0; px < radius; px++) {
+            int hits = 0;
+
+            for (int s = 0; s < SUB * SUB; s++) {
+                int dx = outer - ((px * SUB + s % SUB) * 2 + 1);
+                int dy = outer - ((py * SUB + s / SUB) * 2 + 1);
+                int d2 = dx * dx + dy * dy;
+                if (d2 <= outer * outer && d2 >= inner * inner) hits++;
+            }
+            if (hits == 0) continue;
+
+            int color = (255 - 255 * hits / (SUB * SUB)) * 0x010101;
+            int right = x + w - 1 - px;
+            int bottom = y + h - 1 - py;
+            DrawPixel(x + px, y + py, color);
+            DrawPixel(right, y + py, color);
+            DrawPixel(x + px, bottom, color);
+            DrawPixel(right, bottom, color);
+        }
+    }
+}
+
+/*
  * `back` draws a tappable chevron on the left.
  *
  * There is no way to ask a PocketBook whether it has page/back keys --
@@ -335,9 +389,9 @@ static void draw_header_ex(const char *title, int back)
         int chip = header_h * 2 / 3;
         int cy = (header_h - chip) / 2;
 
-        DrawRectRound(margin / 2, cy, chip, chip, chip / 4, BLACK);
+        draw_frame(margin / 2, cy, chip, chip, chip / 4);
         SetFont(font_body, BLACK);
-        DrawTextRect(margin / 2, cy + chip / 4, chip, chip / 2, "<", ALIGN_CENTER);
+        DrawTextRect(margin / 2, cy, chip, chip, "<", ALIGN_CENTER | VALIGN_MIDDLE);
         add_row(cy, chip, ACT_GO_BACK);
 
         text_x = margin / 2 + chip + margin / 2;
@@ -375,7 +429,8 @@ static int draw_insecure_banner(int y)
 static void draw_footer(const char *hint)
 {
     SetFont(font_hint, DGRAY);
-    DrawTextRect(margin, screen_h - row_h, screen_w - margin * 2, row_h / 2,
+    /* A gap above, because the buttons at the bottom end exactly there. */
+    DrawTextRect(margin, screen_h - row_h * 3 / 4, screen_w - margin * 2, row_h / 2,
                  hint, ALIGN_CENTER | DOTS);
 }
 
@@ -395,9 +450,9 @@ static int draw_field(int y, const char *label, const char *value, int action)
 
 static void draw_button_at(int x, int y, int w, const char *text, int action)
 {
-    DrawRectRound(x, y, w, row_h, row_h / 4, BLACK);
+    draw_frame(x, y, w, row_h, row_h / 4);
     SetFont(font_body, BLACK);
-    DrawTextRect(x, y + row_h / 4, w, row_h / 2, text, ALIGN_CENTER);
+    DrawTextRect(x, y, w, row_h, text, ALIGN_CENTER | VALIGN_MIDDLE);
 
     add_row_at(x, y, w, row_h, action);
 }
@@ -818,11 +873,7 @@ static void draw_download_screen(void)
     y += dl_dyn_h + row_h / 3;
 
     if (st->state == DL_RUNNING) {
-        DrawRectRound(margin, y, screen_w - margin * 2, row_h, row_h / 4, BLACK);
-        SetFont(font_body, BLACK);
-        DrawTextRect(margin, y + row_h / 4, screen_w - margin * 2, row_h / 2,
-                     "Cancel", ALIGN_CENTER);
-        add_row(y, row_h, ACT_CANCEL_DL);
+        draw_button(y, "Cancel", ACT_CANCEL_DL);
     } else {
         SetFont(font_hint, BLACK);
         DrawTextRect(margin, y, screen_w - margin * 2, row_h * 2,
@@ -833,9 +884,7 @@ static void draw_download_screen(void)
                        ACT_BACK_TO_ITEMS);
     }
 
-    SetFont(font_hint, DGRAY);
-    DrawTextRect(margin, screen_h - row_h, screen_w - margin * 2, row_h / 2,
-                 "Sleep is held off while downloading", ALIGN_CENTER | DOTS);
+    draw_footer("Sleep is held off while downloading");
 
     FullUpdate();
 }
