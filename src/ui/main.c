@@ -33,12 +33,7 @@
 #define MAX_USERS     128
 #define MAX_ITEMS     64      /* one page; paging fetches the next */
 
-/*
- * How far one "page" of description scrolls. DrawTextRect reports no line
- * metrics, so this is a character count tuned to the body font rather than a
- * real line count -- see the note in docs/PLAN.md.
- */
-#define DESC_PAGE     400
+#define MAX_DESC_PAGES 64
 #define RESPONSE_CAP  (2 * 1024 * 1024)
 
 typedef enum {
@@ -103,7 +98,15 @@ static char current_library_id[ABS_MAX_ID];
 static char current_library_name[ABS_MAX_NAME];
 
 static abs_item_detail detail;
-static int detail_scroll;
+
+/* Where each description page starts, filled in while paging forward, so
+ * paging back lands on exactly the same text. */
+static int desc_start[MAX_DESC_PAGES];
+static int desc_page;
+static int desc_next;               /* start of the next page, 0 = last page */
+
+static int library_page;
+static int library_pages = 1;       /* worked out while drawing the list */
 
 /*
  * Snapshot of the book being downloaded.
@@ -206,7 +209,7 @@ static void save_state(void)
 
     memset(&st, 0, sizeof st);
     st.screen = (int)current_screen;
-    st.page = item_page;
+    st.page = search_query[0] ? 0 : item_page;   /* a search is not restored */
     snprintf(st.library_id, sizeof st.library_id, "%s", current_library_id);
     snprintf(st.library_name, sizeof st.library_name, "%s", current_library_name);
     if (current_screen == SCREEN_DETAIL) {
@@ -463,6 +466,22 @@ static int draw_button(int y, const char *text, int action)
     return y + row_h;
 }
 
+/* Bottom row of a paged list: previous, one action of its own, next. */
+static void draw_pager(int page, int pages, const char *text, int action)
+{
+    int py = screen_h - row_h * 2;
+    int third = (screen_w - margin * 2 - margin) / 3;
+
+    if (page > 0) {
+        draw_button_at(margin, py, third, "< Prev", ACT_PREV_PAGE);
+    }
+    draw_button_at(margin + third + margin / 2, py, third, text, action);
+    if (page + 1 < pages) {
+        draw_button_at(margin + (third + margin / 2) * 2, py, third,
+                       "Next >", ACT_NEXT_PAGE);
+    }
+}
+
 static void draw_setup_screen(void)
 {
     ClearScreen();
@@ -542,15 +561,21 @@ static void draw_libraries_screen(void)
         y += row_h / 6;
     }
 
+    library_pages = 1;
     if (library_count > 0) {
+        int per_page = (screen_h - row_h * 5 / 2 - y) / row_h;
+        if (per_page < 1) per_page = 1;
+        library_pages = (library_count + per_page - 1) / per_page;
+        if (library_page >= library_pages) library_page = library_pages - 1;
+
+        int first = library_page * per_page;
         SetFont(font_body, BLACK);
-        for (int i = 0; i < library_count; i++) {
+        for (int i = first; i < library_count && i < first + per_page; i++) {
             DrawTextRect(margin, y + row_h / 4, screen_w - margin * 2, row_h / 2,
                          libraries[i].name, ALIGN_LEFT | DOTS);
             DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
             add_row(y, row_h, ACT_PICK_LIBRARY_BASE + i);
             y += row_h;
-            if (y > screen_h - row_h * 3) break;
         }
     } else {
         SetFont(font_body, DGRAY);
@@ -561,8 +586,12 @@ static void draw_libraries_screen(void)
         y += row_h * 2;
     }
 
-    y += row_h / 2;
-    draw_button(y, "Setup", ACT_OPEN_SETUP);
+    if (library_pages > 1) {
+        draw_pager(library_page, library_pages, "Setup", ACT_OPEN_SETUP);
+    } else {
+        y += row_h / 2;
+        draw_button(y, "Setup", ACT_OPEN_SETUP);
+    }
 
     draw_footer("Menu for setup  |  Back to exit");
     FullUpdate();
@@ -610,9 +639,31 @@ static void draw_item_row(int i, int y)
     DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
 }
 
+static int item_pages(void)
+{
+    int pages = (items_per_page > 0)
+        ? (item_total + items_per_page - 1) / items_per_page : 1;
+    return (pages < 1) ? 1 : pages;
+}
+
+/*
+ * Which of `items` are on screen. The library arrives a page at a time, but a
+ * search delivers every hit at once and is paged here.
+ */
+static int first_visible_item(void)
+{
+    return search_query[0] ? item_page * items_per_page : 0;
+}
+
+static int end_visible_item(void)
+{
+    int end = first_visible_item() + items_per_page;
+    return (end < item_count) ? end : item_count;
+}
+
 static void draw_items_screen(void)
 {
-    char counter[64];
+    char counter[192];
 
     ClearScreen();
     row_count = 0;
@@ -629,38 +680,27 @@ static void draw_items_screen(void)
                      "No books on this page.", ALIGN_LEFT);
     }
 
-    for (int i = 0; i < item_count; i++) {
+    for (int i = first_visible_item(); i < end_visible_item(); i++) {
         item_row_y[i] = y;
         draw_item_row(i, y);
         add_row(y, row_h, ACT_PICK_ITEM_BASE + i);
         y += row_h;
     }
 
-    /* Pager. */
-    int pages = (items_per_page > 0)
-        ? (item_total + items_per_page - 1) / items_per_page : 1;
-    if (pages < 1) pages = 1;
+    int pages = item_pages();
 
-    int py = screen_h - row_h * 2;
-
-    if (search_query[0]) {
-        /* Results are a single list, so the pager is replaced by a way out. */
-        draw_button_at(margin, py, screen_w - margin * 2, "Clear search",
-                       ACT_CLEAR_SEARCH);
+    if (!search_query[0]) {
+        draw_pager(item_page, pages, "Search", ACT_SEARCH);
+    } else if (pages > 1) {
+        draw_pager(item_page, pages, "Clear search", ACT_CLEAR_SEARCH);
     } else {
-        int third = (screen_w - margin * 2 - margin) / 3;
-
-        if (item_page > 0) {
-            draw_button_at(margin, py, third, "< Prev", ACT_PREV_PAGE);
-        }
-        draw_button_at(margin + third + margin / 2, py, third, "Search", ACT_SEARCH);
-        if (item_page + 1 < pages) {
-            draw_button_at(margin + (third + margin / 2) * 2, py, third,
-                           "Next >", ACT_NEXT_PAGE);
-        }
+        draw_button(screen_h - row_h * 2, "Clear search", ACT_CLEAR_SEARCH);
     }
 
-    if (search_query[0]) {
+    if (search_query[0] && pages > 1) {
+        snprintf(counter, sizeof counter, "Page %d of %d  -  %d results for \"%s\"",
+                 item_page + 1, pages, item_count, search_query);
+    } else if (search_query[0]) {
         snprintf(counter, sizeof counter, "%d result%s for \"%s\"",
                  item_count, item_count == 1 ? "" : "s", search_query);
     } else {
@@ -670,6 +710,39 @@ static void draw_items_screen(void)
     draw_footer(counter);
 
     FullUpdate();
+}
+
+/*
+ * How many bytes of `text` fit in a box, ending between words.
+ *
+ * DrawTextRect does not say how far it got, so measure prefixes instead. Cuts
+ * only happen at white space, which also keeps UTF-8 sequences whole.
+ * Uses the current font. Returns the whole length when everything fits.
+ */
+static int text_that_fits(const char *text, int w, int h)
+{
+    static char part[ABS_MAX_DESC];
+    int len = (int)strlen(text);
+
+    if (len >= (int)sizeof part) len = (int)sizeof part - 1;
+    if (TextRectHeight(w, text, ALIGN_LEFT) <= h) return len;
+
+    int fits = 0, limit = len;              /* `limit` is known not to fit */
+    while (limit - fits > 1) {
+        int cut = (fits + limit) / 2;
+        while (cut > fits && text[cut] != ' ' && text[cut] != '\n') cut--;
+        if (cut == fits) {                  /* no gap below: look above */
+            cut = (fits + limit) / 2 + 1;
+            while (cut < limit && text[cut] != ' ' && text[cut] != '\n') cut++;
+            if (cut >= limit) break;
+        }
+
+        memcpy(part, text, (size_t)cut);
+        part[cut] = '\0';
+        if (TextRectHeight(w, part, ALIGN_LEFT) <= h) fits = cut;
+        else limit = cut;
+    }
+    return fits;
 }
 
 static void draw_detail_screen(void)
@@ -759,16 +832,24 @@ static void draw_detail_screen(void)
     DrawLine(margin, y, screen_w - margin, y, LGRAY);
     y += row_h / 4;
 
-    /* Description fills whatever is left, scrolled with the page buttons. */
+    /* Description fills whatever is left, a page at a time. */
     int desc_top = y;
     int desc_h = screen_h - row_h * 3 - desc_top;
     if (desc_h > 0 && detail.description[0]) {
-        const char *text = detail.description;
-        int len = (int)strlen(text);
-        if (detail_scroll > 0 && detail_scroll < len) text += detail_scroll;
+        static char shown[ABS_MAX_DESC];
+        const char *text = detail.description + desc_start[desc_page];
 
         SetFont(font_body, BLACK);
-        DrawTextRect(margin, desc_top, screen_w - margin * 2, desc_h, text, ALIGN_LEFT);
+        int n = text_that_fits(text, screen_w - margin * 2, desc_h);
+        int next = n;
+        while (text[next] == ' ' || text[next] == '\n') next++;
+
+        /* n == 0: not even one word fits, so there is nothing to page by. */
+        desc_next = (n > 0 && text[next] != '\0') ? desc_start[desc_page] + next : 0;
+        if (n == 0) n = (int)strlen(text);
+
+        snprintf(shown, sizeof shown, "%.*s", n, text);
+        DrawTextRect(margin, desc_top, screen_w - margin * 2, desc_h, shown, ALIGN_LEFT);
     } else if (!detail.description[0]) {
         SetFont(font_hint, DGRAY);
         DrawTextRect(margin, desc_top, screen_w - margin * 2, row_h,
@@ -1181,7 +1262,9 @@ static void fetch_detail(const char *item_id)
         manifest_save();
     }
 
-    detail_scroll = 0;
+    desc_page = 0;
+    desc_start[0] = 0;
+    desc_next = 0;
     server_position = -1;
 
     /*
@@ -1415,7 +1498,7 @@ static void do_sign_in(void)
 static void cover_tick_cb(void)
 {
     if (current_screen != SCREEN_ITEMS) return;      /* user moved on */
-    if (cover_load_index >= item_count) return;
+    if (cover_load_index >= end_visible_item()) return;
 
     int i = cover_load_index++;
     ibitmap *bmp = abs_cover_get(&config, items[i].id, cover_w, cover_h, 1);
@@ -1427,14 +1510,14 @@ static void cover_tick_cb(void)
         PartialUpdate(0, y, screen_w, row_h);
     }
 
-    if (cover_load_index < item_count) {
+    if (cover_load_index < end_visible_item()) {
         SetWeakTimer("abs_covers", cover_tick_cb, 50);
     }
 }
 
 static void start_cover_loading(void)
 {
-    cover_load_index = 0;
+    cover_load_index = first_visible_item();
     if (item_count > 0 && cover_w > 0) {
         SetWeakTimer("abs_covers", cover_tick_cb, 250);
     }
@@ -1697,6 +1780,52 @@ static void go_back(void)
     }
 }
 
+/*
+ * One page forward (1) or back (-1) on whatever is showing.
+ *
+ * The page keys and the on-screen buttons both end up here, so they cannot
+ * disagree about where a list ends. At either end nothing happens, not even a
+ * repaint.
+ */
+static void turn_page(int step)
+{
+    /* The busy screen has no targets; a key must not act on what it covers. */
+    if (row_count == 0) return;
+
+    switch (current_screen) {
+    case SCREEN_LIBRARIES:
+        if (library_page + step < 0 || library_page + step >= library_pages) return;
+        library_page += step;
+        draw_current_screen();
+        break;
+
+    case SCREEN_ITEMS:
+        if (item_page + step < 0 || item_page + step >= item_pages()) return;
+        item_page += step;
+        if (search_query[0]) {
+            draw_current_screen();
+            start_cover_loading();
+        } else {
+            defer_items("Loading...");
+        }
+        break;
+
+    case SCREEN_DETAIL:
+        if (step > 0) {
+            if (desc_next <= 0 || desc_page + 1 >= MAX_DESC_PAGES) return;
+            desc_start[++desc_page] = desc_next;
+        } else {
+            if (desc_page == 0) return;
+            desc_page--;
+        }
+        draw_current_screen();
+        break;
+
+    default:
+        break;                              /* setup and download: one page */
+    }
+}
+
 static void handle_action(int action)
 {
     switch (action) {
@@ -1835,15 +1964,13 @@ static void handle_action(int action)
         break;
 
     case ACT_PREV_PAGE:
-        if (item_page > 0) {
-            item_page--;
-            defer_items("Loading...");
-        }
+    case ACT_SCROLL_UP:
+        turn_page(-1);
         break;
 
     case ACT_NEXT_PAGE:
-        item_page++;
-        defer_items("Loading...");
+    case ACT_SCROLL_DOWN:
+        turn_page(1);
         break;
 
     case ACT_BACK_TO_ITEMS:
@@ -1853,23 +1980,6 @@ static void handle_action(int action)
 
     case ACT_GO_BACK:
         go_back();
-        break;
-
-    case ACT_SCROLL_DOWN:
-        if (current_screen == SCREEN_DETAIL) {
-            int len = (int)strlen(detail.description);
-            if (detail_scroll + DESC_PAGE < len) {
-                detail_scroll += DESC_PAGE;
-                draw_current_screen();
-            }
-        }
-        break;
-
-    case ACT_SCROLL_UP:
-        if (current_screen == SCREEN_DETAIL && detail_scroll > 0) {
-            detail_scroll = (detail_scroll > DESC_PAGE) ? detail_scroll - DESC_PAGE : 0;
-            draw_current_screen();
-        }
         break;
 
     default:
@@ -1919,12 +2029,27 @@ static void close_fonts(void)
     if (font_hint)  { CloseFont(font_hint);  font_hint  = NULL; }
 }
 
+/*
+ * 1 for a page-forward key, -1 for page-back, 0 for anything else. Models
+ * differ in which codes their keys send; some have a joystick instead.
+ */
+static int page_key_step(int key)
+{
+    switch (key) {
+    case IV_KEY_NEXT: case IV_KEY_NEXT2: case IV_KEY_RIGHT: case IV_KEY_DOWN:
+        return 1;
+    case IV_KEY_PREV: case IV_KEY_PREV2: case IV_KEY_LEFT: case IV_KEY_UP:
+        return -1;
+    default:
+        return 0;
+    }
+}
+
 /* Keys we act on, so we can also swallow their release events. */
 static int is_navigation_key(int key)
 {
     return key == IV_KEY_BACK || key == IV_KEY_HOME || key == IV_KEY_MENU ||
-           key == IV_KEY_PREV || key == IV_KEY_PREV2 ||
-           key == IV_KEY_NEXT || key == IV_KEY_NEXT2;
+           page_key_step(key) != 0;
 }
 
 static int main_handler(int type, int par1, int par2)
@@ -2036,19 +2161,8 @@ static int main_handler(int type, int par1, int par2)
         if (par1 == IV_KEY_BACK || par1 == IV_KEY_HOME) {
             go_back();
             return 1;
-        } else if (par1 == IV_KEY_NEXT || par1 == IV_KEY_NEXT2) {
-            if (current_screen == SCREEN_ITEMS) {
-                handle_action(ACT_NEXT_PAGE);
-            } else if (current_screen == SCREEN_DETAIL) {
-                handle_action(ACT_SCROLL_DOWN);
-            }
-            return 1;
-        } else if (par1 == IV_KEY_PREV || par1 == IV_KEY_PREV2) {
-            if (current_screen == SCREEN_ITEMS) {
-                handle_action(ACT_PREV_PAGE);
-            } else if (current_screen == SCREEN_DETAIL) {
-                handle_action(ACT_SCROLL_UP);
-            }
+        } else if (page_key_step(par1) != 0) {
+            turn_page(page_key_step(par1));
             return 1;
         } else if (par1 == IV_KEY_MENU) {
             current_screen = (current_screen == SCREEN_SETUP)

@@ -20,6 +20,8 @@ app could — so books are downloaded where the firmware indexes them, and opene
 - **Browse your library** — paged book lists with cover art, and a detail view with
   author, narrator, series, length, file count, chapter count and description.
 - **Search** any library.
+- **Page keys work everywhere there is something to page**: libraries, book lists, search
+  results and long descriptions. Back goes one step up.
 - **Download books** with a progress bar and cancel, resuming interrupted transfers rather
   than starting a 300 MB file over. Sleep is held off while transferring, free space is
   checked first, and a cover is written alongside the audio.
