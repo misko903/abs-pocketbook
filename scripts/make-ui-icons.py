@@ -38,7 +38,7 @@ ICONS = {
     "play": '<circle cx="50" cy="50" r="40"/><path d="M41 32V68L70 50Z"/>',
     "genres": "".join(f'<rect x="{x}" y="{y}" width="31" height="31" rx="4"/>' for y in (13, 56) for x in (13, 56)),
     "author": '<circle cx="50" cy="31" r="19"/><path d="M13 88C13 48 87 48 87 88Z"/>',
-    "series": '<rect x="12" y="38" width="50" height="50" rx="4"/><path d="M25 25H71Q75 25 75 29V75M38 12H84Q88 12 88 16V62"/>',
+    "series": '<rect x="12" y="38" width="50" height="50" rx="4"/><path fill="none" d="M25 25H71Q75 25 75 29V75M38 12H84Q88 12 88 16V62"/>',
     "narrator": '<rect x="36" y="9" width="28" height="50" rx="14"/><path d="M20 45C20 84 80 84 80 45M50 74V91M33 91H67"/>',
     "tag": '<path d="M12 12H50L89 51L51 89L12 50Z"/><circle cx="32" cy="32" r="6"/>',
 }
