@@ -6,10 +6,10 @@
  * finds the installed version as a string of its own in the program, and the
  * linker would fold it into the end of the longer one.
  */
-#define ABS_CLIENT_VERSION "1.2.0"
+#define ABS_CLIENT_VERSION "1.2.1"
 
 /*
- * Human-readable one-liner for the footer, e.g. "AudioPocketShelf 1.2.0 (build 1421)".
+ * Human-readable one-liner for the settings, e.g. "AudioPocketShelf 1.2.1 (build 1421)".
  *
  * The build stamp comes from -DABS_BUILD_ID at compile time and exists so a
  * glance at the device answers "is this the build I just deployed?" -- over

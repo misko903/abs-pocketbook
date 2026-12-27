@@ -28,7 +28,7 @@ source that one file, so the container invocation exists in a single place -- th
 already drifted once.
 
 **Every build stamps the commit into the binary and shows it on screen** (`build 016647f`,
-in the book list footer). This exists because two deploys in a row silently failed to
+in the settings, under *Check for updates*). This exists because two deploys in a row silently failed to
 reach the device and there was no way to tell which build was running. A trailing `+`
 means the tree was dirty, so the stamp does not fully describe the binary. Because it is
 the commit rather than a timestamp, `scripts/release.sh` and the release workflow can
@@ -65,8 +65,15 @@ binding needs a touch equivalent.
 
 **Hit-testing must match on both axes.** `add_row_at` takes x and width. Matching y alone
 made every side-by-side button pair resolve to whichever was registered first — Delete
-played the book, "Next" fired Prev. Use `draw_button_at` rather than hand-rolling
+played the book, "Next" fired Prev. Use `draw_button` rather than hand-rolling
 rectangles, so geometry and hit area cannot disagree.
+
+**The status panel shifts the whole picture.** The firmware moves the framebuffer down by
+`PanelHeight()` whether the app draws the panel or not, and what does not fit wraps round to
+the top. So call `SetPanelType(PANEL_ENABLED)` first, measure with `ScreenHeight() -
+PanelHeight()` (`set_geometry`), and `DrawPanel()` before `FullUpdate()` (`show_screen`).
+1.2.0 used the full height and lost its bottom buttons on a PB634. A simulator that ignores
+the panel does not show this.
 
 **`DrawRectRound()` takes `(x, y, w, h, color, flags)`, not a radius.** The header leaves the
 arguments unnamed. It draws four 5 px bars and a broken-looking bottom edge; use
@@ -123,6 +130,13 @@ applies to `global.cfg` and anything else under `system/config/`. `scripts/resto
 and `device-backup/` exist because of this.
 
 ## Code layout and conventions
+
+The look follows [PB Community Market](https://github.com/misko903/pocketbook-market), sizes
+included. Icons: `scripts/make-ui-icons.py`.
+
+Every text on the screen goes through `tr("English")`, with its translations in
+`src/core/lang.inc`; `make test` fails when one is missing or its `%` formats differ. Avoid
+plurals ("Books: %d"). The log stays English.
 
 `src/core/` must never include `inkview.h`. It holds parsing, URL construction, progress
 math and path handling, and is covered by ~250 host assertions in `tests/test_core.c` that

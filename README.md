@@ -9,7 +9,9 @@ not made by the Audiobookshelf project or by PocketBook. What is different here:
 - everything can be done with the page keys,
 - updates from inside the app,
 - downloaded books work without Wi-Fi and can be deleted, newer progress on the server is
-  not overwritten, and the buttons and switches look like the reader's own.
+  not overwritten,
+- looks like the reader's own apps and speaks its language: English, Slovak, Czech, German,
+  Polish, French, Spanish and Italian.
 
 It is a native [Audiobookshelf](https://www.audiobookshelf.org/) client for PocketBook
 e-readers, built with the InkView SDK.
@@ -32,7 +34,7 @@ app could — so books are downloaded where the firmware indexes them, and opene
   author, narrator, series, length, file count, chapter count and description.
 - **Search** any library.
 - **Works with the keys alone** — see [Keys](#keys).
-- **Updates itself**: Setup, *Check for updates*. The package is checked against its
+- **Updates itself**: Settings, *Check for updates*. The package is checked against its
   SHA-256, and if the new version does not start, the previous one comes back.
 - **Download books** with a progress bar and cancel, resuming interrupted transfers rather
   than starting a 300 MB file over. Sleep is held off while transferring, free space is
@@ -43,7 +45,7 @@ app could — so books are downloaded where the firmware indexes them, and opene
 - **Works offline.** Without Wi-Fi the app opens the list of downloaded books, with their
   covers, and they play from there.
 - **Does not overwrite newer progress.** If another device is further on, the app asks
-  which position to keep. Sending progress can be switched off in Setup.
+  which position to keep. Sending progress can be switched off in Settings.
 - **Delete books from the reader**, with the size of each book and the free space shown.
 - **See the server's position** for a book, so you can tell where you got to on another
   device.
@@ -57,7 +59,7 @@ app could — so books are downloaded where the firmware indexes them, and opene
 | Next | next page, then the next book | mark an item; hold again to use it |
 | Previous | previous page or book | one step back |
 | Back | one step back | |
-| Menu | setup | |
+| Menu | settings | |
 
 While an item is marked, short presses move the mark. Where there is nothing to page, a
 short press marks at once. Going back or touching the screen ends it. Everything works by
@@ -69,8 +71,9 @@ touch too.
 |---|---|---|---|
 | PocketBook Verse Pro | PB634 | 6.10 (`U634.6.10.3425`) | Audio over Bluetooth or USB-C; no speaker |
 
-The original app was tested there; version 1.2.0 has so far only run in a simulator, and
-its RK3566 program has not been on a real reader yet. Nothing else has been tried. The UI scales off `ScreenWidth()`/`ScreenHeight()` rather
+Version 1.2.0 ran there, but its screen was shifted down and the bottom buttons cut off;
+1.2.1 fixes that and has so far only run in a simulator. The RK3566 program has not been on
+a real reader yet. Nothing else has been tried. The UI scales off `ScreenWidth()`/`ScreenHeight()` rather
 than assuming the Verse Pro's 1072x1448, so other 6.x PocketBooks with audio have a fair chance of working — but that is an
 expectation, not a claim. Reports welcome.
 

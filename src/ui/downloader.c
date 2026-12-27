@@ -11,7 +11,9 @@
 #include <unistd.h>
 
 #include "core/paths.h"
+#include "core/i18n.h"
 #include "ui/log.h"
+#include "ui/net.h"
 
 static abs_dl_status status;
 
@@ -133,7 +135,7 @@ static int start_track(int index)
      * downloaded 100-track book meant 100 stack frames to do nothing. */
     for (;;) {
         if (index >= dl_item.track_count) {
-            finish(DL_DONE, "Download complete.");
+            finish(DL_DONE, tr("Download complete."));
             return 0;
         }
 
@@ -176,19 +178,19 @@ static int start_track(int index)
 
     out_file = fopen(part_path, resume_from > 0 ? "ab" : "wb");
     if (out_file == NULL) {
-        finish(DL_FAILED, "Could not write to the audiobook folder.");
+        finish(DL_FAILED, tr("Could not write to the audiobook folder."));
         return 0;
     }
 
     char url[ABS_MAX_URL + ABS_MAX_TOKEN + 128];
     if (abs_url_track_download(&dl_cfg, dl_item.id, t->ino, url, sizeof url) == 0) {
-        finish(DL_FAILED, "Server address is too long.");
+        finish(DL_FAILED, tr("Server address is too long."));
         return 0;
     }
 
     easy = curl_easy_init();
     if (easy == NULL) {
-        finish(DL_FAILED, "Could not start the transfer.");
+        finish(DL_FAILED, tr("Out of memory."));
         return 0;
     }
 
@@ -198,7 +200,7 @@ static int start_track(int index)
     if (abs_auth_header_token(dl_cfg.token, auth, sizeof auth) > 0) {
         struct curl_slist *appended = curl_slist_append(easy_headers, auth);
         if (appended == NULL) {
-            finish(DL_FAILED, "Out of memory starting the transfer.");
+            finish(DL_FAILED, tr("Out of memory."));
             return 0;
         }
         easy_headers = appended;
@@ -252,8 +254,8 @@ int abs_dl_start(const abs_config *cfg, const abs_item_detail *item,
 
     if (item->track_count <= 0) {
         status.state = DL_FAILED;
-        snprintf(status.message, sizeof status.message,
-                 "This book has no audio files.");
+        snprintf(status.message, sizeof status.message, "%s",
+                 tr("This book has no audio files."));
         return 0;
     }
 
@@ -264,8 +266,8 @@ int abs_dl_start(const abs_config *cfg, const abs_item_detail *item,
 
     if (!make_dirs(target_dir)) {
         status.state = DL_FAILED;
-        snprintf(status.message, sizeof status.message,
-                 "Could not create the audiobook folder.");
+        snprintf(status.message, sizeof status.message, "%s",
+                 tr("Could not create the audiobook folder."));
         return 0;
     }
 
@@ -274,7 +276,7 @@ int abs_dl_start(const abs_config *cfg, const abs_item_detail *item,
         free_bytes < item->tracks_total_size + (32 * 1024 * 1024)) {
         status.state = DL_FAILED;
         snprintf(status.message, sizeof status.message,
-                 "Not enough space: needs %lld MB, %lld MB free.",
+                 tr("Not enough space: needs %lld MB, %lld MB free."),
                  item->tracks_total_size / (1024 * 1024),
                  free_bytes / (1024 * 1024));
         return 0;
@@ -283,14 +285,14 @@ int abs_dl_start(const abs_config *cfg, const abs_item_detail *item,
     multi = curl_multi_init();
     if (multi == NULL) {
         status.state = DL_FAILED;
-        snprintf(status.message, sizeof status.message, "Could not start downloads.");
+        snprintf(status.message, sizeof status.message, "%s",
+                 tr("Out of memory."));
         return 0;
     }
 
     status.state = DL_RUNNING;
     status.track_count = item->track_count;
     status.total_bytes = item->tracks_total_size;
-    snprintf(status.message, sizeof status.message, "Starting...");
 
     block_sleep(1);
     return start_track(0);
@@ -305,7 +307,8 @@ int abs_dl_pump(void)
     int running = 0;
     CURLMcode mc = curl_multi_perform(multi, &running);
     if (mc != CURLM_OK) {
-        finish(DL_FAILED, curl_multi_strerror(mc));
+        abs_log("transfer failed: %s", curl_multi_strerror(mc));
+        finish(DL_FAILED, tr("The connection was interrupted."));
         return 0;
     }
 
@@ -323,14 +326,13 @@ int abs_dl_pump(void)
         cleanup_transfer();
 
         if (result != CURLE_OK) {
-            char err[192];
-            snprintf(err, sizeof err, "%s", curl_easy_strerror(result));
-            finish(DL_FAILED, err);
+            abs_log("transfer failed: %d (%s)", (int)result, curl_easy_strerror(result));
+            finish(DL_FAILED, abs_curl_message(result));
             return 0;
         }
         if (http_code >= 400) {
             char err[128];
-            snprintf(err, sizeof err, "Server refused the file (HTTP %ld).", http_code);
+            snprintf(err, sizeof err, tr("The server refused the file (HTTP %ld)."), http_code);
             finish(DL_FAILED, err);
             return 0;
         }
@@ -352,7 +354,7 @@ int abs_dl_pump(void)
         /* Only now is the file whole, so only now does it get its real name.
          * A .part left behind is a resume point, not a broken audiobook. */
         if (rename(part_path, final_path) != 0) {
-            finish(DL_FAILED, "Could not finish writing the file.");
+            finish(DL_FAILED, tr("Could not finish writing the file."));
             return 0;
         }
 
@@ -371,7 +373,7 @@ void abs_dl_cancel(void)
     if (status.state != DL_RUNNING) return;
     /* The .part file is left deliberately: cancelling should cost time, not
      * the bytes already fetched. */
-    finish(DL_CANCELLED, "Download stopped. It can be resumed.");
+    finish(DL_CANCELLED, tr("Download stopped. It can be resumed."));
 }
 
 const abs_dl_status *abs_dl_status_get(void)

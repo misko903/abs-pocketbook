@@ -20,6 +20,7 @@
 
 #include "core/abs_api.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/paths.h"
 #include "core/manifest.h"
 #include "core/state.h"
@@ -27,6 +28,7 @@
 #include "core/version.h"
 #include "ui/covers.h"
 #include "ui/downloader.h"
+#include "ui/icons.h"
 #include "core/update.h"
 #include "ui/log.h"
 #include "ui/net.h"
@@ -52,16 +54,19 @@ typedef enum {
 
 typedef struct {
     int x, y, w, h, action;
+    int button;                     /* marked around, not inside */
 } hit_row;
 
 #define MAX_ROWS 24
 
 static ifont *font_title;
-static ifont *font_body;
-static ifont *font_hint;
+static ifont *font_row;
+static ifont *font_sub;
 
+/* screen_h is without the status panel, see set_geometry(). */
 static int screen_w, screen_h;
-static int margin, row_h, header_h;
+static int margin, row_h, header_h, footer_h;
+static int paints;                  /* full repaints so far */
 
 static screen_id current_screen = SCREEN_SETUP;
 
@@ -78,9 +83,9 @@ enum { ACT_NONE = 0, ACT_EDIT_SERVER, ACT_EDIT_ADMIN_USER, ACT_EDIT_ADMIN_PASS,
        ACT_PREV_PAGE, ACT_NEXT_PAGE, ACT_BACK_TO_ITEMS, ACT_GO_BACK,
        ACT_SCROLL_UP, ACT_SCROLL_DOWN,
        ACT_DOWNLOAD, ACT_CANCEL_DL, ACT_PLAY,
-       ACT_SEARCH, ACT_CLEAR_SEARCH,
+       ACT_SEARCH,
        ACT_DOWNLOADS, ACT_CONNECT, ACT_TOGGLE_SYNC,
-       ACT_PLAY_LOCAL, ACT_DELETE, ACT_DELETE_LOCAL, ACT_UPDATE,
+       ACT_PLAY_LOCAL, ACT_DELETE, ACT_DELETE_LOCAL, ACT_UPDATE, ACT_EXIT,
        ACT_PICK_LIBRARY_BASE = 1000,     /* + index into `libraries` */
        ACT_PICK_ITEM_BASE    = 2000,     /* + index into `items` */
        ACT_PICK_LOCAL_BASE   = 3000 };   /* + index into `manifest` */
@@ -385,6 +390,35 @@ static void wipe_password(void)
 /* ---------------------------------------------------------------- drawing -- */
 
 /*
+ * The look is that of PB Community Market, sizes included: a header with icons,
+ * rows with a thin line under them, and below either the page number between
+ * two arrows or a bar with two actions.
+ *
+ * Coordinates start below the status panel of the reader. The firmware shifts
+ * the picture down by the height of the panel whether the app draws it or not,
+ * so whoever uses all of ScreenHeight() loses the bottom of the screen; it
+ * shows up at the top. 1.2.0 did that.
+ */
+static void set_geometry(void)
+{
+    screen_w = ScreenWidth();
+    screen_h = ScreenHeight() - PanelHeight();
+    margin   = screen_w / 25;
+    row_h    = screen_h / 9;
+    header_h = screen_h / 9;
+    footer_h = screen_h / 11;
+
+    /* Must be non-zero: the server treats limit=0 as "no limit" and would
+     * return the entire library in one response. */
+    items_per_page = (screen_h - header_h - footer_h) / row_h;
+    if (items_per_page < 4) items_per_page = 4;
+    if (items_per_page > MAX_ITEMS) items_per_page = MAX_ITEMS;
+
+    /* A square: covers of audiobooks usually are, and tall ones fit in too. */
+    cover_h = cover_w = row_h * 4 / 5;
+}
+
+/*
  * Register a tappable area.
  *
  * Both axes are stored. Matching on y alone made every side-by-side pair
@@ -400,6 +434,7 @@ static void add_row_at(int x, int y, int w, int h, int action)
         rows[row_count].w = w;
         rows[row_count].h = h;
         rows[row_count].action = action;
+        rows[row_count].button = 0;
         row_count++;
     }
 }
@@ -465,6 +500,7 @@ static void fill_round(int x, int y, int w, int h, int radius, int line,
     }
 }
 
+
 /* Width of the outlines: 3 px on a 1072 px screen, as the firmware has. */
 static int line_width(void)
 {
@@ -473,46 +509,96 @@ static int line_width(void)
 }
 
 /*
- * `back` draws a tappable chevron on the left.
+ * One line of text, in the middle of the height it is given. What does not fit
+ * is cut here: with DOTS alone a tall enough box may get a second line.
+ */
+static void draw_line(ifont *font, int color, int x, int y, int w, int h,
+                      const char *text, int align)
+{
+    char cut[512];
+
+    SetFont(font, color);
+    if (StringWidth(text) > w) {
+        size_t n = strlen(text);
+        if (n > sizeof cut - 4) n = sizeof cut - 4;
+        do {
+            /* never inside of a UTF-8 character */
+            while (n > 0 && ((unsigned char)text[n] & 0xc0) == 0x80) n--;
+            snprintf(cut, sizeof cut, "%.*s...", (int)n, text);
+        } while (StringWidth(cut) > w && n-- > 0);
+        text = cut;
+    }
+    DrawTextRect(x, y, w, h, text, align | VALIGN_MIDDLE | DOTS);
+}
+
+/* As many lines as it takes, at most `max_h` high. Returns the y below them. */
+static int draw_lines(ifont *font, int color, int x, int y, int w, int max_h,
+                      const char *text)
+{
+    if (text == NULL || text[0] == '\0' || max_h <= 0) return y;
+
+    SetFont(font, color);
+    int h = TextRectHeight(w, text, ALIGN_LEFT);
+    if (h > max_h) h = max_h;
+    DrawTextRect(x, y, w, h, text, ALIGN_LEFT);
+    return y + h;
+}
+
+static int search_size(void) { return header_h / 2 * 4 / 5; }
+
+/*
+ * `back` draws the arrow on the left, else the name of the app stands in the
+ * middle beside its icon. `search` leaves room for add_search().
  *
  * There is no way to ask a PocketBook whether it has page/back keys --
  * inkview offers QueryTouchpanel() but nothing for hardware keys, and keys are
  * user-remappable anyway. So every key action must also have a touch route.
  */
-static void draw_header_ex(const char *title, int back)
+static void draw_header(const char *title, int back, int search)
 {
-    int text_x = margin;
-
-    if (back) {
-        int size = header_h * 3 / 8;
-        int cy = header_h / 2;
-
-        /* A plain chevron, stacked from short bars so it stays solid. */
-        for (int i = 0; i <= size / 2; i++) {
-            int thick = line_width() + 2;
-            FillArea(margin + i, cy - i - 1, thick, 2, BLACK);
-            FillArea(margin + i, cy + i - 1, thick, 2, BLACK);
-        }
-        add_row(0, header_h, ACT_GO_BACK);
-
-        text_x = margin * 2 + size / 2;
-    }
+    int s = header_h / 2;
+    int iy = (header_h - s) / 2;
 
     SetFont(font_title, BLACK);
-    DrawTextRect(text_x, header_h / 4, screen_w - text_x - margin, header_h / 2,
-                 title, ALIGN_LEFT | DOTS);
-    DrawLine(0, header_h, screen_w, header_h, DGRAY);
+    if (back) {
+        int x = margin * 2 + s;
+        int room = screen_w - x - margin - (search ? s + margin : 0);
+        abs_draw_icon(UI_ICON_BACK, margin, iy, s, BLACK);
+        draw_line(font_title, BLACK, x, 0, room, header_h, title, ALIGN_LEFT);
+        add_row_at(0, 0, screen_w / 3, header_h - 3, ACT_GO_BACK);
+    } else {
+        int gap = margin / 2;
+        int w = StringWidth(title) + 2;
+        int x = (screen_w - s - gap - w) / 2;
+        abs_draw_icon(UI_ICON_APP, x, iy, s, BLACK);
+        draw_line(font_title, BLACK, x + s + gap, 0, w, header_h, title, ALIGN_LEFT);
+    }
+    FillArea(0, header_h - 3, screen_w, 3, BLACK);
 }
 
-static int can_pick(int row)
+/* After the rows, so that choosing with the keys starts at the first of them. */
+static void add_search(void)
 {
-    switch (rows[row].action) {
+    int s = search_size();
+
+    abs_draw_icon(UI_ICON_SEARCH, screen_w - margin - s, (header_h - s) / 2, s, BLACK);
+    add_row_at(screen_w - margin * 2 - s, 0, margin * 2 + s, header_h - 3, ACT_SEARCH);
+}
+
+static int can_pick_action(int action)
+{
+    switch (action) {
     case ACT_GO_BACK: case ACT_PREV_PAGE: case ACT_NEXT_PAGE:
     case ACT_SCROLL_UP: case ACT_SCROLL_DOWN:
         return 0;                           /* the keys do these already */
     default:
         return 1;
     }
+}
+
+static int can_pick(int row)
+{
+    return can_pick_action(rows[row].action);
 }
 
 /* The next row to choose from `row` on, or -1 if there is none that way. */
@@ -525,21 +611,34 @@ static int next_pick(int row, int step)
 }
 
 /*
- * The mark is a bar in the margin, where nothing else is drawn. So it can be
- * moved by repainting two small strips instead of the screen.
+ * The mark is a frame where nothing else is drawn: inside a row, around a
+ * button. So moving it needs no repainting of the screen.
  */
 static void draw_pick(int color, int flush)
 {
     if (pick_row < 0 || pick_row >= row_count) return;
 
     const hit_row *r = &rows[pick_row];
-    int x = (r->x > 0 ? r->x : margin) - margin * 2 / 5;
-    int w = margin / 4;
-    int y = r->y + r->h / 8;
-    int h = r->h * 3 / 4;
+    int line = (screen_w / 250 > 3) ? screen_w / 250 : 3;
+    int side = r->button ? -2 * line : margin / 3;
+    int top = r->button ? -2 * line : line;
+    int x = r->x + side;
+    int y = r->y + top;
+    int w = r->w - 2 * side;
+    int h = r->button ? r->h + 4 * line : r->h - 2 * line - 2;
 
-    FillArea(x, y, w, h, color);
+    FillArea(x, y, w, line, color);
+    FillArea(x, y + h - line, w, line, color);
+    FillArea(x, y, line, h, color);
+    FillArea(x + w - line, y, line, h, color);
     if (flush) PartialUpdate(x, y, w, h);
+}
+
+static void show_screen(void)
+{
+    DrawPanel(NULL, "", NULL, -1);
+    FullUpdate();
+    paints++;
 }
 
 /* Every screen ends its painting here. */
@@ -554,12 +653,7 @@ static void finish_screen(void)
             pick_row = next_pick(-1, 1);
         draw_pick(BLACK, 0);
     }
-    FullUpdate();
-}
-
-static void draw_header(const char *title)
-{
-    draw_header_ex(title, 0);
+    show_screen();
 }
 
 /*
@@ -573,33 +667,105 @@ static int draw_insecure_banner(int y)
 {
     if (!config.insecure) return y;
 
-    SetFont(font_hint, BLACK);
-    DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2,
-                 "! Certificate checking is off (insecure=1)",
-                 ALIGN_CENTER | DOTS);
-    return y + row_h / 2 + row_h / 8;
+    draw_line(font_sub, BLACK, margin, y, screen_w - margin * 2, row_h / 3,
+              tr("Certificate checking is off (insecure=1)"), ALIGN_LEFT);
+    return y + row_h / 3;
 }
 
-static void draw_footer(const char *hint)
+/* Below a list of several pages: the arrows and the page number. */
+static void draw_pager(int y, int page, int pages)
 {
-    SetFont(font_hint, DGRAY);
-    /* A gap above, because the buttons at the bottom end exactly there. */
-    DrawTextRect(margin, screen_h - row_h * 3 / 4, screen_w - margin * 2, row_h / 2,
-                 hint, ALIGN_CENTER | DOTS);
+    char text[32];
+    int s = footer_h / 2;
+    int iy = y + (footer_h - s) / 2;
+
+    FillArea(0, y, screen_w, 2, BLACK);
+    abs_draw_icon(UI_ICON_BACK, margin, iy, s, page > 0 ? BLACK : LGRAY);
+    abs_draw_icon(UI_ICON_NEXT, screen_w - margin - s, iy, s,
+                  page + 1 < pages ? BLACK : LGRAY);
+    snprintf(text, sizeof text, "%d / %d", page + 1, pages);
+    draw_line(font_row, BLACK, 0, y, screen_w, footer_h, text, ALIGN_CENTER);
+
+    add_row_at(0, y, screen_w / 3, footer_h, ACT_PREV_PAGE);
+    add_row_at(screen_w / 3, y, screen_w - screen_w / 3, footer_h, ACT_NEXT_PAGE);
 }
 
+static void draw_bar_half(int x, ui_icon icon, const char *text, int action)
+{
+    int y = screen_h - footer_h;
+    int half = screen_w / 2;
+    int s = footer_h * 9 / 20;
+    int gap = margin / 2;
+
+    SetFont(font_row, BLACK);
+    int w = StringWidth(text) + 2;
+    if (w > half - s - gap - margin) w = half - s - gap - margin;
+    int left = x + (half - s - gap - w) / 2;
+
+    abs_draw_icon(icon, left, y + (footer_h - s) / 2, s, BLACK);
+    draw_line(font_row, BLACK, left + s + gap, y, w, footer_h, text, ALIGN_LEFT);
+    add_row_at(x, y + 2, half, footer_h - 2, action);
+}
+
+/* The bottom of a main screen: two actions beside each other. */
+static void draw_bar(ui_icon icon1, const char *text1, int action1,
+                     ui_icon icon2, const char *text2, int action2)
+{
+    int y = screen_h - footer_h;
+
+    FillArea(0, y, screen_w, 2, BLACK);
+    FillArea(screen_w / 2, y + footer_h / 5, 2, footer_h * 3 / 5, LGRAY);
+    draw_bar_half(0, icon1, text1, action1);
+    draw_bar_half(screen_w / 2, icon2, text2, action2);
+}
+
+/* The two texts of a row, or just the first one in the middle. */
+static void draw_row_text(int x, int y, int w, int h, const char *title,
+                          const char *subtitle)
+{
+    if (subtitle == NULL || subtitle[0] == '\0') {
+        draw_line(font_row, BLACK, x, y, w, h, title, ALIGN_LEFT);
+    } else {
+        draw_line(font_row, BLACK, x, y + h / 10, w, h / 2, title, ALIGN_LEFT);
+        draw_line(font_sub, DGRAY, x, y + h * 11 / 20, w, h * 7 / 20, subtitle,
+                  ALIGN_LEFT);
+    }
+    DrawLine(margin, y + h - 1, screen_w - margin, y + h - 1, LGRAY);
+}
+
+/* A row with an icon and perhaps a value on the right. Returns the y below. */
+static int draw_menu_row(int y, ui_icon icon, const char *title,
+                         const char *value, int action)
+{
+    int h = footer_h;
+    int s = h * 9 / 20;
+    int x = margin * 2 + s;
+    int value_w = 0;
+
+    if (value != NULL) {
+        SetFont(font_row, DGRAY);
+        value_w = StringWidth(value) + 2;
+        draw_line(font_row, DGRAY, screen_w - margin - value_w, y, value_w, h,
+                  value, ALIGN_RIGHT);
+    }
+    abs_draw_icon(icon, margin, y + (h - s) / 2, s, BLACK);
+    draw_row_text(x, y, screen_w - x - margin * 2 - value_w, h, title, NULL);
+    add_row(y, h, action);
+    return y + h;
+}
+
+/* A setting: its name on the left, what it is set to on the right. */
 static int draw_field(int y, const char *label, const char *value, int action)
 {
-    int label_w = (screen_w - margin * 2) * 2 / 5;
+    int h = footer_h;
 
-    SetFont(font_body, BLACK);
-    DrawTextRect(margin, y + row_h / 4, label_w, row_h / 2, label, ALIGN_LEFT | DOTS);
-    DrawTextRect(margin + label_w, y + row_h / 4, screen_w - margin * 2 - label_w,
-                 row_h / 2, value, ALIGN_RIGHT | DOTS);
-    DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
-
-    add_row(y, row_h, action);
-    return y + row_h;
+    SetFont(font_row, BLACK);
+    int w = StringWidth(label) + 2;
+    draw_row_text(margin, y, w, h, label, NULL);
+    draw_line(font_row, DGRAY, margin * 2 + w, y, screen_w - margin * 3 - w, h,
+              value, ALIGN_RIGHT);
+    add_row(y, h, action);
+    return y + h;
 }
 
 /*
@@ -609,38 +775,39 @@ static int draw_field(int y, const char *label, const char *value, int action)
  */
 typedef enum { BTN_NORMAL, BTN_MAIN, BTN_OFF } btn_style;
 
-static void draw_button_style(int x, int y, int w, const char *text, int action,
-                              btn_style style)
+/* Buttons are always at the bottom. */
+static int button_y(void) { return screen_h - margin - footer_h; }
+
+static void draw_button(int x, int w, const char *text, int action, btn_style style)
 {
+    int y = button_y();
+    int h = footer_h;
     int frame = (style == BTN_OFF) ? LGRAY : BLACK;
 
-    fill_round(x, y, w, row_h, screen_w / 100, line_width(), frame,
+    fill_round(x, y, w, h, margin / 4, line_width(), frame,
                (style == BTN_MAIN) ? BLACK : WHITE);
-    SetFont(font_body, (style == BTN_MAIN) ? WHITE : frame);
-    DrawTextRect(x, y, w, row_h, text, ALIGN_CENTER | VALIGN_MIDDLE);
 
-    if (style != BTN_OFF) add_row_at(x, y, w, row_h, action);
+    /* Some languages need longer words than others. */
+    SetFont(font_row, BLACK);
+    ifont *font = (StringWidth(text) > w - margin) ? font_sub : font_row;
+    draw_line(font, (style == BTN_MAIN) ? WHITE : frame, x + margin / 4, y,
+              w - margin / 2, h, text, ALIGN_CENTER);
+
+    if (style != BTN_OFF && row_count < MAX_ROWS) {
+        add_row_at(x, y, w, h, action);
+        rows[row_count - 1].button = 1;
+    }
 }
 
-static void draw_button_at(int x, int y, int w, const char *text, int action)
+/* Two buttons side by side. */
+static void draw_buttons(const char *text1, int action1, btn_style style1,
+                         const char *text2, int action2, btn_style style2)
 {
-    draw_button_style(x, y, w, text, action, BTN_NORMAL);
-}
+    int gap = margin / 2;
+    int w = (screen_w - margin * 2 - gap) / 2;
 
-static int draw_button(int y, const char *text, int action)
-{
-    draw_button_at(margin, y, screen_w - margin * 2, text, action);
-    return y + row_h;
-}
-
-/* Two buttons side by side, the first one being the main action. */
-static void draw_button_pair(int y, const char *main_text, int main_action,
-                             const char *text, int action)
-{
-    int w = (screen_w - margin * 2 - margin / 2) / 2;
-
-    draw_button_style(margin, y, w, main_text, main_action, BTN_MAIN);
-    draw_button_at(margin + w + margin / 2, y, w, text, action);
+    draw_button(margin, w, text1, action1, style1);
+    draw_button(margin + w + gap, w, text2, action2, style2);
 }
 
 /*
@@ -654,14 +821,12 @@ static int draw_switch(int y, const char *label, int on, int action)
     int w = screen_w * 126 / 1072;
     int h = screen_w * 55 / 1072;
     int x = screen_w - margin - w;
-    int sy = y + (row_h - h) / 2;
+    int sy = y + (footer_h - h) / 2;
     int pill = w * 65 / 100;
     int color = on ? BLACK : 0x777777;
     int px = on ? x + w - pill : x;
 
-    SetFont(font_body, BLACK);
-    DrawTextRect(margin, y, x - margin * 2, row_h, label,
-                 ALIGN_LEFT | VALIGN_MIDDLE | DOTS);
+    draw_row_text(margin, y, x - margin * 2, footer_h, label, NULL);
 
     fill_round(x, sy, w, h, h / 2, line_width(), color, WHITE);
     fill_round(px, sy, pill, h, h / 2, line_width(), color, color);
@@ -670,202 +835,169 @@ static int draw_switch(int y, const char *label, int on, int action)
     FillArea(x + h / 2, sy, w - h, line_width(), color);
     FillArea(x + h / 2, sy + h - line_width(), w - h, line_width(), color);
 
-    SetFont(font_hint, WHITE);
-    DrawTextRect(px, sy, pill, h, on ? "on" : "off", ALIGN_CENTER | VALIGN_MIDDLE);
-    DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
+    draw_line(font_sub, WHITE, px, sy, pill, h, on ? "on" : "off", ALIGN_CENTER);
 
-    add_row(y, row_h, action);
-    return y + row_h;
+    add_row(y, footer_h, action);
+    return y + footer_h;
 }
 
-/* Bottom row of a paged list: previous, one action of its own, next. */
-static void draw_pager(int page, int pages, const char *text, int action)
-{
-    int py = screen_h - row_h * 2;
-    int third = (screen_w - margin * 2 - margin) / 3;
-
-    draw_button_style(margin, py, third, "< Prev", ACT_PREV_PAGE,
-                      page > 0 ? BTN_NORMAL : BTN_OFF);
-    draw_button_at(margin + third + margin / 2, py, third, text, action);
-    draw_button_style(margin + (third + margin / 2) * 2, py, third,
-                      "Next >", ACT_NEXT_PAGE,
-                      page + 1 < pages ? BTN_NORMAL : BTN_OFF);
-}
+/* --------------------------------------------------------------- screens -- */
 
 static void draw_setup_screen(void)
 {
+    const char *unset = tr("Not set");
+
     ClearScreen();
     row_count = 0;
+    draw_header(tr("Settings"), 1, 0);
 
-    draw_header("AudioPocketShelf");
+    int w = screen_w - margin * 2;
+    int y = draw_insecure_banner(header_h + margin / 2);
 
-    int y = header_h + row_h / 3;
+    y = draw_lines(font_sub, DGRAY, margin, y, w, row_h * 2 / 3,
+                   config.token[0]
+                       ? tr("Keys of the reader: hold Next to choose and again to confirm, "
+                            "hold Previous to go back.")
+                       : tr("Sign in once as an admin. This reader gets its own key, "
+                            "your password is not saved."));
+    y += margin / 2;
 
-    y = draw_insecure_banner(y);
-
-    SetFont(font_hint, DGRAY);
-    DrawTextRect(margin, y, screen_w - margin * 2, row_h,
-                 "Sign in once as an admin. This device gets its own API key; "
-                 "your password is not saved.", ALIGN_LEFT);
-    y += row_h + row_h / 4;
-
-    y = draw_field(y, "Server",
-                   form_server[0] ? form_server : "(tap to set)",
+    y = draw_field(y, tr("Server"), form_server[0] ? form_server : unset,
                    ACT_EDIT_SERVER);
-    y = draw_field(y, "Admin username",
-                   form_admin_user[0] ? form_admin_user : "(tap to set)",
-                   ACT_EDIT_ADMIN_USER);
-    y = draw_field(y, "Admin password",
-                   form_admin_pass[0] ? "(entered)" : "(tap to set)",
-                   ACT_EDIT_ADMIN_PASS);
-    y = draw_field(y, "Create key for",
-                   form_target_user[0] ? form_target_user
-                                       : (form_admin_user[0] ? form_admin_user
-                                                             : "(same as admin)"),
+    y = draw_field(y, tr("Admin name"),
+                   form_admin_user[0] ? form_admin_user : unset, ACT_EDIT_ADMIN_USER);
+    y = draw_field(y, tr("Admin password"),
+                   form_admin_pass[0] ? tr("Entered") : unset, ACT_EDIT_ADMIN_PASS);
+    y = draw_field(y, tr("Listener"),
+                   form_target_user[0] ? form_target_user : tr("The same account"),
                    ACT_EDIT_TARGET_USER);
-    y = draw_switch(y, "Send listening progress", !config.no_sync, ACT_TOGGLE_SYNC);
-    char version[32];
-    snprintf(version, sizeof version, "Version %s", ABS_CLIENT_VERSION);
-    y = draw_field(y, version, "Check for updates", ACT_UPDATE);
+    y = draw_switch(y, tr("Send listening progress"), !config.no_sync, ACT_TOGGLE_SYNC);
 
-    y += row_h / 2;
-    draw_button_style(margin, y, screen_w - margin * 2, "Sign in and create key",
-                      ACT_SIGN_IN, BTN_MAIN);
-    y += row_h + row_h / 3;
+    draw_row_text(margin, y, w, footer_h, tr("Check for updates"), abs_version_string());
+    add_row(y, footer_h, ACT_UPDATE);
+    y += footer_h + margin / 2;
 
-    if (status_message[0]) {
-        SetFont(font_hint, BLACK);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h * 3 / 2,
-                     status_message, ALIGN_LEFT);
-        y += row_h * 3 / 2;
-    }
+    draw_lines(font_sub, BLACK, margin, y, w, button_y() - margin / 4 - y, status_message);
 
-    int half = (screen_w - margin * 2 - margin / 2) / 2;
-    int x = margin;
-    if (config.token[0] && library_count >= 0) {
-        draw_button_at(x, y, half, "Show libraries", ACT_SHOW_LIBRARIES);
-        x += half + margin / 2;
-    }
-    if (manifest.count > 0) {
-        draw_button_at(x, y, half, "Downloaded books", ACT_DOWNLOADS);
-    }
-
-    draw_footer(abs_version_string());
+    int books = manifest.count > 0;
+    draw_buttons(tr("Sign in"), ACT_SIGN_IN, BTN_MAIN,
+                 books ? tr("Downloaded books") : tr("Exit"),
+                 books ? ACT_DOWNLOADS : ACT_EXIT, BTN_NORMAL);
 
     finish_screen();
+}
+
+/* What the last sync did. Only this strip changes when it is done. */
+static void draw_status(int flush)
+{
+    int h = row_h / 2;
+
+    FillArea(0, status_y, screen_w, h - 1, WHITE);
+    draw_line(font_sub, DGRAY, margin, status_y, screen_w - margin * 2, h - 1,
+              status_message, ALIGN_LEFT);
+    if (flush) PartialUpdate(0, status_y, screen_w, h - 1);
 }
 
 static void draw_libraries_screen(void)
 {
     ClearScreen();
     row_count = 0;
+    draw_header("AudioPocketShelf", 0, 0);
 
-    draw_header("Libraries");
-
-    int y = header_h + row_h / 3;
-    y = draw_insecure_banner(y);
+    int y = draw_insecure_banner(header_h);
 
     /*
      * Sync reports here, not on the setup screen: this is where the app lands
-     * on launch, and the result was previously written to status_message and
-     * never drawn.
+     * on launch. With downloads a sync may still report, so keep its place.
      */
     status_y = y;
     if (status_message[0] || manifest.count > 0) {
-        /* With downloads a sync may still report, so keep its place free. */
-        SetFont(font_hint, DGRAY);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2,
-                     status_message, ALIGN_LEFT | DOTS);
-        y += row_h / 2 + row_h / 6;
-        DrawLine(margin, y, screen_w - margin, y, LGRAY);
-        y += row_h / 6;
+        draw_status(0);
+        y += row_h / 2;
+        DrawLine(margin, y - 1, screen_w - margin, y - 1, LGRAY);
     }
 
     if (manifest.count > 0) {
         char count[16];
         snprintf(count, sizeof count, "%d", manifest.count);
-        y = draw_field(y, "Downloaded books", count, ACT_DOWNLOADS);
+        y = draw_menu_row(y, UI_ICON_DOWNLOAD, tr("Downloaded books"), count, ACT_DOWNLOADS);
     }
 
+    int bottom = screen_h - footer_h;
     library_pages = 1;
     if (library_count > 0) {
-        int per_page = (screen_h - row_h * 5 / 2 - y) / row_h;
+        int per_page = (bottom - y) / footer_h;
+        if (library_count > per_page) {
+            bottom -= footer_h;             /* the arrows go above the bar */
+            per_page--;
+        }
         if (per_page < 1) per_page = 1;
         library_pages = (library_count + per_page - 1) / per_page;
         if (library_page >= library_pages) library_page = library_pages - 1;
 
         int first = library_page * per_page;
-        SetFont(font_body, BLACK);
         for (int i = first; i < library_count && i < first + per_page; i++) {
-            DrawTextRect(margin, y + row_h / 4, screen_w - margin * 2, row_h / 2,
-                         libraries[i].name, ALIGN_LEFT | DOTS);
-            DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
-            add_row(y, row_h, ACT_PICK_LIBRARY_BASE + i);
-            y += row_h;
+            y = draw_menu_row(y, UI_ICON_LIBRARY, libraries[i].name, NULL,
+                              ACT_PICK_LIBRARY_BASE + i);
         }
+        if (library_pages > 1) draw_pager(bottom, library_page, library_pages);
     } else {
-        SetFont(font_body, DGRAY);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h * 2,
-                     (library_count == 0) ? "No book libraries on this server."
-                                          : "Not connected yet.",
-                     ALIGN_LEFT);
-        y += row_h * 2;
+        if (library_count < 0) {
+            y = draw_menu_row(y, UI_ICON_UPDATE, tr("Connect"), NULL, ACT_CONNECT);
+        }
+        draw_lines(font_row, DGRAY, margin, y + margin, screen_w - margin * 2,
+                   bottom - y - margin,
+                   library_count < 0 ? tr("Not connected yet.")
+                                     : tr("No book libraries on this server."));
     }
 
-    if (library_pages > 1) {
-        draw_pager(library_page, library_pages, "Setup", ACT_OPEN_SETUP);
-    } else {
-        y += row_h / 2;
-        draw_button(y, "Setup", ACT_OPEN_SETUP);
-    }
-
-    draw_footer("Hold Next to select  |  Hold Previous to go back");
+    draw_bar(UI_ICON_GEAR, tr("Settings"), ACT_OPEN_SETUP,
+             UI_ICON_EXIT, tr("Exit"), ACT_EXIT);
     finish_screen();
 }
 
+/* The cover, or a note in a frame for a book without one (or not loaded yet). */
+static void draw_cover(const ibitmap *cover, int x, int y, int w, int h)
+{
+    if (cover != NULL) {
+        DrawBitmap(x + (w - cover->width) / 2, y + (h - cover->height) / 2, cover);
+        return;
+    }
+    int s = w * 9 / 20;
+    DrawRect(x, y, w, h, LGRAY);
+    abs_draw_icon(UI_ICON_AUDIO, x + (w - s) / 2, y + (h - s) / 2, s, DGRAY);
+}
+
 /*
- * One row of a book list. `dir` is where a downloaded book is, else NULL. Cover on the left, title above author and length.
+ * One row of a book list. `dir` is where a downloaded book is, else NULL.
  *
- * Split out so a cover arriving later can repaint just its own row instead of
- * forcing a full-screen refresh, which on e-ink is both slow and visibly
- * flashy.
+ * It paints nothing outside of its own height, so a cover arriving later can
+ * repaint just its row instead of forcing a full-screen refresh, which on
+ * e-ink is both slow and visibly flashy.
  */
 static void draw_book_row(int y, const char *id, const char *dir,
-                          const char *title, const char *author, const char *meta)
+                          const char *title, const char *author, const char *meta,
+                          int downloaded)
 {
-    int text_x = margin;
-    int author_w;
+    char subtitle[ABS_MAX_NAME + 80];
+    int x = margin + cover_w + margin * 3 / 4;
+    int small = row_h / 3;
+    int w = screen_w - x - margin - (downloaded ? small + margin / 2 : 0);
 
-    if (cover_w > 0) {
-        int cy = y + (row_h - cover_h) / 2;
+    /* Covers are only drawn from cache here: fetching happens on a timer,
+     * never during a paint. */
+    ibitmap *cover = dir != NULL
+        ? abs_cover_get_saved(&config, id, dir, cover_w, cover_h)
+        : abs_cover_get(&config, id, cover_w, cover_h, 0);
+    draw_cover(cover, margin, y + (row_h - cover_h) / 2, cover_w, cover_h);
 
-        /* Covers are only drawn from cache here: fetching happens on a timer,
-         * never during a paint. */
-        ibitmap *bmp = dir != NULL
-            ? abs_cover_get_saved(&config, id, dir, cover_w, cover_h)
-            : abs_cover_get(&config, id, cover_w, cover_h, 0);
-        if (bmp != NULL) {
-            DrawBitmap(margin + (cover_w - bmp->width) / 2,
-                       y + (row_h - bmp->height) / 2, bmp);
-        } else {
-            /* Placeholder keeps the text aligned while covers load. */
-            DrawRect(margin, cy, cover_w, cover_h, LGRAY);
-        }
-        text_x = margin + cover_w + margin / 2;
+    if (downloaded) {
+        abs_draw_icon(UI_ICON_CHECK, screen_w - margin - small,
+                      y + (row_h - small) / 2, small, BLACK);
     }
 
-    SetFont(font_body, BLACK);
-    DrawTextRect(text_x, y + row_h / 8, screen_w - text_x - margin, row_h / 2,
-                 title, ALIGN_LEFT | DOTS);
-
-    SetFont(font_hint, DGRAY);
-    author_w = screen_w - text_x - margin * 3 / 2 - StringWidth(meta);
-    DrawTextRect(text_x, y + row_h / 2, author_w, row_h / 3, author,
-                 ALIGN_LEFT | DOTS);
-    DrawTextRect(text_x, y + row_h / 2, screen_w - text_x - margin, row_h / 3,
-                 meta, ALIGN_RIGHT | DOTS);
-
-    DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
+    snprintf(subtitle, sizeof subtitle, "%s%s%s", author, author[0] ? " · " : "", meta);
+    draw_row_text(x, y, w, row_h, title, subtitle);
 }
 
 static void draw_item_row(int i, int y)
@@ -873,7 +1005,8 @@ static void draw_item_row(int i, int y)
     char meta[64];
 
     abs_format_duration(items[i].duration, meta, sizeof meta);
-    draw_book_row(y, items[i].id, NULL, items[i].title, items[i].author, meta);
+    draw_book_row(y, items[i].id, NULL, items[i].title, items[i].author, meta,
+                  abs_manifest_find(&manifest, items[i].id) != NULL);
 }
 
 static int item_pages(void)
@@ -898,23 +1031,27 @@ static int end_visible_item(void)
     return (end < item_count) ? end : item_count;
 }
 
+
 static void draw_items_screen(void)
 {
-    char counter[192];
+    char title[192];
 
     ClearScreen();
     row_count = 0;
 
-    draw_header_ex(search_query[0] ? search_query
-                                   : (current_library_name[0] ? current_library_name
-                                                              : "Books"), 1);
+    if (search_query[0]) {
+        snprintf(title, sizeof title, tr("Search: %s"), search_query);
+    } else {
+        snprintf(title, sizeof title, "%s",
+                 current_library_name[0] ? current_library_name : tr("Books"));
+    }
+    draw_header(title, 1, 1);
 
-    int y = header_h + row_h / 4;
+    int y = header_h;
 
     if (item_count <= 0) {
-        SetFont(font_body, DGRAY);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h * 2,
-                     "No books on this page.", ALIGN_LEFT);
+        draw_lines(font_row, DGRAY, margin, y + margin, screen_w - margin * 2, row_h,
+                   tr("No books here."));
     }
 
     for (int i = first_visible_item(); i < end_visible_item(); i++) {
@@ -924,28 +1061,8 @@ static void draw_items_screen(void)
         y += row_h;
     }
 
-    int pages = item_pages();
-
-    if (!search_query[0]) {
-        draw_pager(item_page, pages, "Search", ACT_SEARCH);
-    } else if (pages > 1) {
-        draw_pager(item_page, pages, "Clear search", ACT_CLEAR_SEARCH);
-    } else {
-        draw_button(screen_h - row_h * 2, "Clear search", ACT_CLEAR_SEARCH);
-    }
-
-    if (search_query[0] && pages > 1) {
-        snprintf(counter, sizeof counter, "Page %d of %d  -  %d results for \"%s\"",
-                 item_page + 1, pages, item_count, search_query);
-    } else if (search_query[0]) {
-        snprintf(counter, sizeof counter, "%d result%s for \"%s\"",
-                 item_count, item_count == 1 ? "" : "s", search_query);
-    } else {
-        snprintf(counter, sizeof counter, "Page %d of %d  -  %d books  -  %s",
-                 item_page + 1, pages, item_total, abs_version_string());
-    }
-    draw_footer(counter);
-
+    if (item_pages() > 1) draw_pager(screen_h - footer_h, item_page, item_pages());
+    add_search();
     finish_screen();
 }
 
@@ -982,102 +1099,90 @@ static int text_that_fits(const char *text, int w, int h)
     return fits;
 }
 
+
+/* The cover on the page of a book. */
+static int big_cover_w(void) { return screen_w / 3; }
+static int big_cover_h(void) { return screen_w * 2 / 5; }
+
+/*
+ * The top of the page of a book: the cover, and beside it the title, the
+ * author and `count` lines of facts, the last one in black. Empty ones are
+ * left out. Returns the y below, where a thin line is drawn.
+ */
+static int draw_book_head(const ibitmap *cover, const char *title,
+                          const char *author, char facts[][160], int count)
+{
+    int top = header_h + margin;
+    int cw = cover != NULL ? cover->width : big_cover_w();
+    int ch = cover != NULL ? cover->height : big_cover_w();
+    int x = margin + cw + margin;
+    int w = screen_w - x - margin;
+    int y = top;
+
+    draw_cover(cover, margin, y, cw, ch);
+
+    y = draw_lines(font_title, BLACK, x, y, w, screen_h / 6, title) + margin / 4;
+    y = draw_lines(font_row, BLACK, x, y, w, screen_h / 13, author) + margin / 2;
+    for (int i = 0; i < count; i++) {
+        if (facts[i][0] == '\0') continue;
+        y = draw_lines(font_sub, i == count - 1 ? BLACK : DGRAY, x, y, w,
+                       screen_h / 16, facts[i]) + margin / 6;
+    }
+
+    if (y < top + ch) y = top + ch;
+    y += margin / 2;
+    FillArea(margin, y, screen_w - margin * 2, 1, LGRAY);
+    return y + margin / 2;
+}
+
 static void draw_detail_screen(void)
 {
-    char line[512];
-    char dur[32], size[32];
+    static char facts[5][160];
+    char dur[32], size[32], pos[32];
 
     ClearScreen();
     row_count = 0;
+    draw_header(tr("Book"), 1, 0);
 
-    draw_header_ex(current_library_name[0] ? current_library_name : "Book", 1);
-
-    int y = header_h + row_h / 3;
-
-    int text_x = margin;
-    int big_w = screen_w / 3;
-    int big_h = big_w * 3 / 2;
-
-    ibitmap *cover = abs_cover_get(&config, detail.id, big_w, big_h, 0);
-    if (cover != NULL) {
-        DrawBitmap(margin, y, cover);
-        text_x = margin + cover->width + margin;
-    }
-
-    SetFont(font_title, BLACK);
-    int title_h = row_h;
-    DrawTextRect(text_x, y, screen_w - text_x - margin, title_h * 2,
-                 detail.title, ALIGN_LEFT);
-    y += title_h * 2;
-
-    if (detail.subtitle[0]) {
-        SetFont(font_hint, DGRAY);
-        DrawTextRect(text_x, y, screen_w - text_x - margin, row_h / 2,
-                     detail.subtitle, ALIGN_LEFT | DOTS);
-        y += row_h / 2;
-    }
-
-    SetFont(font_body, BLACK);
-    if (detail.author[0]) {
-        DrawTextRect(text_x, y, screen_w - text_x - margin, row_h / 2,
-                     detail.author, ALIGN_LEFT | DOTS);
-        y += row_h / 2;
-    }
-
-    SetFont(font_hint, DGRAY);
-    if (detail.narrator[0]) {
-        snprintf(line, sizeof line, "Read by %s", detail.narrator);
-        DrawTextRect(text_x, y, screen_w - text_x - margin, row_h / 3, line,
-                     ALIGN_LEFT | DOTS);
-        y += row_h / 3;
-    }
-    if (detail.series[0]) {
-        DrawTextRect(text_x, y, screen_w - text_x - margin, row_h / 3,
-                     detail.series, ALIGN_LEFT | DOTS);
-        y += row_h / 3;
-    }
-
-    /* Push past the cover before the stats line and description. */
-    if (cover != NULL && y < header_h + row_h / 3 + cover->height) {
-        y = header_h + row_h / 3 + cover->height + row_h / 6;
-    }
-
+    memset(facts, 0, sizeof facts);
     abs_format_duration(detail.duration, dur, sizeof dur);
     abs_format_size(detail.size, size, sizeof size);
-    snprintf(line, sizeof line, "%s  -  %d file%s  -  %d chapters  -  %s%s%s",
-             dur, detail.num_tracks, detail.num_tracks == 1 ? "" : "s",
-             detail.num_chapters, size,
-             detail.published_year[0] ? "  -  " : "", detail.published_year);
-    DrawTextRect(margin, y, screen_w - margin * 2, row_h / 3, line,
-                 ALIGN_LEFT | DOTS);
-    y += row_h / 2;
-
-    if (server_position >= 0 || server_position == -2) {
-        char pos_s[64];
-        SetFont(font_hint, BLACK);
-        if (server_position == -2) {
-            snprintf(line, sizeof line, "Audiobookshelf: finished");
-        } else {
-            abs_format_duration(server_position, pos_s, sizeof pos_s);
-            snprintf(line, sizeof line, "Audiobookshelf: %s of %s", pos_s, dur);
-        }
-        DrawTextRect(text_x, y, screen_w - text_x - margin, row_h / 3, line,
-                     ALIGN_LEFT | DOTS);
-        y += row_h / 3;
+    if (detail.narrator[0]) {
+        snprintf(facts[0], sizeof facts[0], tr("Read by: %s"), detail.narrator);
+    }
+    snprintf(facts[1], sizeof facts[1], "%s", detail.series);
+    snprintf(facts[2], sizeof facts[2], "%s · %s%s%s", dur, size,
+             detail.published_year[0] ? " · " : "", detail.published_year);
+    snprintf(facts[3], sizeof facts[3], tr("Files: %d · Chapters: %d"),
+             detail.num_tracks, detail.num_chapters);
+    if (server_position == -2) {
+        snprintf(facts[4], sizeof facts[4], "%s", tr("Finished"));
+    } else if (server_position > 0) {
+        abs_format_duration(server_position, pos, sizeof pos);
+        snprintf(facts[4], sizeof facts[4], tr("Listened: %s of %s"), pos, dur);
     }
 
-    DrawLine(margin, y, screen_w - margin, y, LGRAY);
-    y += row_h / 4;
+    int y = draw_book_head(abs_cover_get(&config, detail.id, big_cover_w(), big_cover_h(), 0),
+                           detail.title, detail.subtitle[0] && !detail.author[0]
+                               ? detail.subtitle : detail.author,
+                           facts, 5);
 
     /* Description fills whatever is left, a page at a time. */
-    int desc_top = y;
-    int desc_h = screen_h - row_h * 3 - desc_top;
-    if (desc_h > 0 && detail.description[0]) {
+    int w = screen_w - margin * 2;
+    int h = button_y() - margin / 2 - y;
+    desc_next = 0;
+    if (h > 0 && detail.description[0]) {
         static char shown[ABS_MAX_DESC];
         const char *text = detail.description + desc_start[desc_page];
+        int strip = footer_h * 2 / 3;
 
-        SetFont(font_body, BLACK);
-        int n = text_that_fits(text, screen_w - margin * 2, desc_h);
+        SetFont(font_row, BLACK);
+        int n = text_that_fits(text, w, h);
+        int paged = desc_page > 0 || text[n] != '\0';
+        if (paged) {                        /* make room for the arrows */
+            h -= strip;
+            n = text_that_fits(text, w, h);
+        }
         int next = n;
         while (text[next] == ' ' || text[next] == '\n') next++;
 
@@ -1086,37 +1191,32 @@ static void draw_detail_screen(void)
         if (n == 0) n = (int)strlen(text);
 
         snprintf(shown, sizeof shown, "%.*s", n, text);
-        DrawTextRect(margin, desc_top, screen_w - margin * 2, desc_h, shown, ALIGN_LEFT);
+        DrawTextRect(margin, y, w, h, shown, ALIGN_LEFT);
+
+        if (paged) {
+            int s = strip * 2 / 3;
+            int sy = y + h;
+            abs_draw_icon(UI_ICON_BACK, margin, sy + (strip - s) / 2, s,
+                          desc_page > 0 ? BLACK : LGRAY);
+            abs_draw_icon(UI_ICON_NEXT, screen_w - margin - s, sy + (strip - s) / 2, s,
+                          desc_next > 0 ? BLACK : LGRAY);
+            add_row_at(0, y, screen_w / 3, h + strip, ACT_SCROLL_UP);
+            add_row_at(screen_w / 3, y, screen_w - screen_w / 3, h + strip, ACT_SCROLL_DOWN);
+        }
     } else if (!detail.description[0]) {
-        SetFont(font_hint, DGRAY);
-        DrawTextRect(margin, desc_top, screen_w - margin * 2, row_h,
-                     "No description.", ALIGN_LEFT);
+        draw_lines(font_sub, DGRAY, margin, y, w, h, tr("No description."));
     }
 
-    /* Tap the lower part of the description to go down, the upper part to go
-     * back up -- the usual e-reader idiom, and it needs no extra chrome. */
-    if (desc_h > row_h) {
-        int split = desc_top + desc_h / 3;
-        add_row(desc_top, split - desc_top, ACT_SCROLL_UP);
-        add_row(split, desc_top + desc_h - split, ACT_SCROLL_DOWN);
+    /* Always the same buttons; what cannot be used now is gray. */
+    if (abs_manifest_find(&manifest, detail.id) != NULL) {
+        draw_buttons(tr("Play"), ACT_PLAY, BTN_MAIN, tr("Delete"), ACT_DELETE, BTN_NORMAL);
+    } else {
+        char label[64];
+        abs_format_size(detail.tracks_total_size, size, sizeof size);
+        snprintf(label, sizeof label, tr("Download (%s)"), size);
+        draw_buttons(label, ACT_DOWNLOAD, detail.track_count > 0 ? BTN_MAIN : BTN_OFF,
+                     tr("Delete"), ACT_NONE, BTN_OFF);
     }
-
-    /* Actions sit above the description so they are always reachable without
-     * scrolling. */
-    int act_y = screen_h - row_h * 2;
-    const abs_download *have = abs_manifest_find(&manifest, detail.id);
-
-    if (have != NULL) {
-        draw_button_pair(act_y, "Play", ACT_PLAY, "Delete", ACT_DELETE);
-    } else if (detail.track_count > 0) {
-        char label[64], sz[32];
-        abs_format_size(detail.tracks_total_size, sz, sizeof sz);
-        snprintf(label, sizeof label, "Download  (%s)", sz);
-        draw_button_style(margin, act_y, screen_w - margin * 2, label,
-                          ACT_DOWNLOAD, BTN_MAIN);
-    }
-
-    draw_footer("Hold Next to select  |  Hold Previous to go back");
     finish_screen();
 }
 
@@ -1133,38 +1233,34 @@ static int dl_dyn_y, dl_dyn_h;
 static void draw_download_dynamic(int flush)
 {
     const abs_dl_status *st = abs_dl_status_get();
-    char line[256], done_s[32], total_s[32];
+    char line[ABS_MAX_NAME + 64], done_s[32], total_s[32];
 
     if (dl_dyn_h <= 0) return;
 
     FillArea(0, dl_dyn_y, screen_w, dl_dyn_h, WHITE);
 
     int y = dl_dyn_y;
-
-    SetFont(font_hint, DGRAY);
-    snprintf(line, sizeof line, "File %d of %d  -  %s",
-             st->track_index + 1, st->track_count, st->current_name);
-    DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2, line,
-                 ALIGN_CENTER | DOTS);
-    y += row_h;
-
-    int bar_w = screen_w - margin * 2;
-    int bar_h = row_h / 2;
+    int w = screen_w - margin * 2;
     int pct = 0;
     if (st->total_bytes > 0) {
         pct = (int)((st->done_bytes * 100) / st->total_bytes);
         if (pct > 100) pct = 100;
     }
 
-    DrawRect(margin, y, bar_w, bar_h, BLACK);
-    if (pct > 0) FillArea(margin + 2, y + 2, (bar_w - 4) * pct / 100, bar_h - 4, BLACK);
-    y += bar_h + row_h / 3;
+    int bar_h = row_h / 3;
+    fill_round(margin, y, w, bar_h, margin / 4, line_width(), BLACK, WHITE);
+    if (pct > 0) FillArea(margin + 6, y + 6, (w - 12) * pct / 100, bar_h - 12, BLACK);
+    y += bar_h + margin / 2;
 
     abs_format_size(st->done_bytes, done_s, sizeof done_s);
     abs_format_size(st->total_bytes, total_s, sizeof total_s);
-    snprintf(line, sizeof line, "%s of %s  (%d%%)", done_s, total_s, pct);
-    SetFont(font_body, BLACK);
-    DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2, line, ALIGN_CENTER);
+    snprintf(line, sizeof line, tr("%s of %s (%d %%)"), done_s, total_s, pct);
+    draw_line(font_row, BLACK, margin, y, w, row_h / 2, line, ALIGN_LEFT);
+    y += row_h / 2;
+
+    snprintf(line, sizeof line, tr("File %d of %d · %s"),
+             st->track_index + 1, st->track_count, st->current_name);
+    draw_line(font_sub, DGRAY, margin, y, w, row_h / 3, line, ALIGN_LEFT);
 
     if (flush) PartialUpdate(0, dl_dyn_y, screen_w, dl_dyn_h);
 }
@@ -1172,39 +1268,28 @@ static void draw_download_dynamic(int flush)
 static void draw_download_screen(void)
 {
     const abs_dl_status *st = abs_dl_status_get();
+    int w = screen_w - margin * 2;
 
     ClearScreen();
     row_count = 0;
+    draw_header(tr("Downloading"), 1, 0);
 
-    draw_header("Downloading");
-
-    int y = header_h + row_h;
-
-    SetFont(font_body, BLACK);
-    DrawTextRect(margin, y, screen_w - margin * 2, row_h, detail.title,
-                 ALIGN_CENTER | DOTS);
-    y += row_h;
+    int y = draw_lines(font_title, BLACK, margin, header_h + margin, w, screen_h / 6,
+                       dl_entry.title) + margin;
 
     /* Everything that changes during the transfer lives in this strip. */
     dl_dyn_y = y;
-    dl_dyn_h = row_h * 2 + row_h / 2;
-    draw_download_dynamic(0);
-    y += dl_dyn_h + row_h / 3;
+    dl_dyn_h = row_h / 3 + margin / 2 + row_h / 2 + row_h / 3;
+    if (st->track_count > 0) draw_download_dynamic(0);
+    y += dl_dyn_h + margin;
 
-    if (st->state == DL_RUNNING) {
-        draw_button(y, "Cancel", ACT_CANCEL_DL);
-    } else {
-        SetFont(font_hint, BLACK);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h * 2,
-                     st->message, ALIGN_CENTER);
-        y += row_h * 2;
+    int running = st->state == DL_RUNNING;
+    draw_lines(running ? font_sub : font_row, running ? DGRAY : BLACK, margin, y, w,
+               button_y() - margin - y,
+               running ? tr("The reader stays awake while downloading.") : st->message);
 
-        draw_button_at(margin, y, screen_w - margin * 2, "Back to book",
-                       ACT_BACK_TO_ITEMS);
-    }
-
-    draw_footer("Sleep is held off while downloading");
-
+    if (running) draw_button(margin, w, tr("Cancel"), ACT_CANCEL_DL, BTN_NORMAL);
+    else draw_button(margin, w, tr("Back to the book"), ACT_BACK_TO_ITEMS, BTN_MAIN);
     finish_screen();
 }
 
@@ -1231,6 +1316,7 @@ static void read_positions(void)
     if (pb_count < 0) pb_count = 0;
 }
 
+
 static void draw_downloads_screen(void)
 {
     char line[160], used[32], room[32];
@@ -1238,46 +1324,39 @@ static void draw_downloads_screen(void)
 
     ClearScreen();
     row_count = 0;
+    draw_header(tr("Downloaded books"), 1, 0);
 
-    draw_header_ex("Downloaded books", library_count >= 0);
+    int y = header_h;
+    int w = screen_w - margin * 2;
 
-    int y = header_h + row_h / 4;
+    /* Usually the reason for being here instead of in the library. */
+    if (status_message[0]) {
+        y = draw_lines(font_sub, BLACK, margin, y + margin / 3, w, row_h / 2,
+                       status_message);
+    }
 
     for (int i = 0; i < manifest.count; i++) total += manifest.items[i].size;
     abs_format_size(total, used, sizeof used);
     abs_format_size(abs_dl_free_space(), room, sizeof room);
-    snprintf(line, sizeof line, "%d book%s, %s  -  %s free", manifest.count,
-             manifest.count == 1 ? "" : "s", used, room);
+    snprintf(line, sizeof line, tr("Books: %d · %s · Free space: %s"),
+             manifest.count, used, room);
+    draw_line(font_sub, DGRAY, margin, y, w, row_h * 2 / 5, line, ALIGN_LEFT);
+    y += row_h * 2 / 5;
+    DrawLine(margin, y - 1, screen_w - margin, y - 1, LGRAY);
 
-    SetFont(font_hint, DGRAY);
-    DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2, line, ALIGN_LEFT | DOTS);
-    y += row_h / 2;
-
-    /* Usually the reason for being here instead of in the library. */
-    if (status_message[0]) {
-        SetFont(font_hint, BLACK);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2,
-                     status_message, ALIGN_LEFT | DOTS);
-        y += row_h / 2;
-    }
-    DrawLine(margin, y, screen_w - margin, y, LGRAY);
-
-    /* One row of buttons, two when there is something to page. */
-    int bottom = screen_h - row_h * 9 / 4;
+    int bottom = screen_h - footer_h;
     int per_page = (bottom - y) / row_h;
-    if (per_page < 1) per_page = 1;
     if (manifest.count > per_page) {
-        per_page = (bottom - row_h * 5 / 4 - y) / row_h;
-        if (per_page < 1) per_page = 1;
+        bottom -= footer_h;                 /* the arrows go above the bar */
+        per_page = (bottom - y) / row_h;
     }
+    if (per_page < 1) per_page = 1;
     downloads_pages = (manifest.count + per_page - 1) / per_page;
     if (downloads_pages < 1) downloads_pages = 1;
     if (downloads_page >= downloads_pages) downloads_page = downloads_pages - 1;
 
     if (manifest.count == 0) {
-        SetFont(font_body, DGRAY);
-        DrawTextRect(margin, y + row_h / 2, screen_w - margin * 2, row_h * 2,
-                     "No downloaded books.", ALIGN_LEFT);
+        draw_lines(font_row, DGRAY, margin, y + margin, w, row_h, tr("No books here."));
     }
 
     int first = downloads_page * per_page;
@@ -1288,40 +1367,33 @@ static void draw_downloads_screen(void)
 
         abs_format_size(e->size, used, sizeof used);
         if (pos > 0 && e->duration > 0) {
-            snprintf(meta, sizeof meta, "%d%%  -  %s",
-                     (int)(pos * 100 / e->duration), used);
+            snprintf(meta, sizeof meta, "%s · %d %%", used,
+                     (int)(pos * 100 / e->duration));
         } else {
             snprintf(meta, sizeof meta, "%s", used);
         }
-        draw_book_row(y, e->item_id, e->dir, e->title, e->author, meta);
+        draw_book_row(y, e->item_id, e->dir, e->title, e->author, meta, 0);
         add_row(y, row_h, ACT_PICK_LOCAL_BASE + i);
         y += row_h;
     }
 
-    int by = screen_h - row_h * 2;
-    const char *go = (library_count >= 0) ? "Libraries" : "Connect";
-    int go_action = (library_count >= 0) ? ACT_SHOW_LIBRARIES : ACT_CONNECT;
+    if (downloads_pages > 1) draw_pager(bottom, downloads_page, downloads_pages);
 
-    if (downloads_pages > 1) {
-        int w = (screen_w - margin * 2 - margin / 2) / 2;
-        draw_button_pair(by - row_h * 5 / 4, go, go_action, "Setup", ACT_OPEN_SETUP);
-        draw_button_style(margin, by, w, "< Prev", ACT_PREV_PAGE,
-                          downloads_page > 0 ? BTN_NORMAL : BTN_OFF);
-        draw_button_style(margin + w + margin / 2, by, w, "Next >", ACT_NEXT_PAGE,
-                          downloads_page + 1 < downloads_pages ? BTN_NORMAL : BTN_OFF);
-        snprintf(line, sizeof line, "Page %d of %d", downloads_page + 1, downloads_pages);
+    if (library_count >= 0) {
+        draw_bar(UI_ICON_LIBRARY, tr("Libraries"), ACT_SHOW_LIBRARIES,
+                 UI_ICON_GEAR, tr("Settings"), ACT_OPEN_SETUP);
     } else {
-        draw_button_pair(by, go, go_action, "Setup", ACT_OPEN_SETUP);
-        snprintf(line, sizeof line, "These books play without Wi-Fi");
+        draw_bar(UI_ICON_UPDATE, tr("Connect"), ACT_CONNECT,
+                 UI_ICON_GEAR, tr("Settings"), ACT_OPEN_SETUP);
     }
-    draw_footer(line);
     finish_screen();
 }
 
 static void draw_local_screen(void)
 {
+    static char facts[2][160];
     const abs_download *e = abs_manifest_find(&manifest, local_id);
-    char line[160], a[32], b[32];
+    char dur[32], other[32];
 
     if (e == NULL) {                        /* deleted meanwhile */
         current_screen = SCREEN_DOWNLOADS;
@@ -1331,46 +1403,28 @@ static void draw_local_screen(void)
 
     ClearScreen();
     row_count = 0;
-    draw_header_ex("Downloaded books", 1);
+    draw_header(tr("Book"), 1, 0);
 
-    int y = header_h + row_h / 3;
-    int text_x = margin;
-    int big_w = screen_w / 3;
-
-    ibitmap *cover = abs_cover_get_saved(&config, e->item_id, e->dir, big_w, big_w * 3 / 2);
-    if (cover != NULL) {
-        DrawBitmap(margin, y, cover);
-        text_x = margin + cover->width + margin;
-    }
-    int text_w = screen_w - text_x - margin;
-
-    SetFont(font_title, BLACK);
-    DrawTextRect(text_x, y, text_w, row_h * 2, e->title, ALIGN_LEFT);
-    y += row_h * 2;
-    SetFont(font_body, BLACK);
-    DrawTextRect(text_x, y, text_w, row_h / 2, e->author, ALIGN_LEFT | DOTS);
-    y += row_h * 3 / 4;
-
-    SetFont(font_hint, DGRAY);
-    abs_format_duration(e->duration, a, sizeof a);
-    abs_format_size(e->size, b, sizeof b);
-    snprintf(line, sizeof line, "%s  -  %s", a, b);
-    DrawTextRect(text_x, y, text_w, row_h / 3, line, ALIGN_LEFT | DOTS);
-    y += row_h / 2;
+    abs_format_duration(e->duration, dur, sizeof dur);
+    abs_format_size(e->size, other, sizeof other);
+    snprintf(facts[0], sizeof facts[0], "%s · %s", dur, other);
 
     double pos = local_position(e);
     if (pos > 0) {
-        abs_format_duration(pos, b, sizeof b);
-        snprintf(line, sizeof line, "Listened on this reader: %s of %s", b, a);
+        abs_format_duration(pos, other, sizeof other);
+        snprintf(facts[1], sizeof facts[1], tr("Listened: %s of %s"), other, dur);
     } else {
-        snprintf(line, sizeof line, "Not started on this reader");
+        snprintf(facts[1], sizeof facts[1], "%s", tr("Not started on this reader"));
     }
-    SetFont(font_hint, BLACK);
-    DrawTextRect(text_x, y, text_w, row_h, line, ALIGN_LEFT);
 
-    draw_button_pair(screen_h - row_h * 2, "Play", ACT_PLAY_LOCAL,
-                     "Delete", ACT_DELETE_LOCAL);
-    draw_footer("Hold Next to select  |  Hold Previous to go back");
+    int y = draw_book_head(abs_cover_get_saved(&config, e->item_id, e->dir,
+                                               big_cover_w(), big_cover_h()),
+                           e->title, e->author, facts, 2);
+    draw_lines(font_sub, DGRAY, margin, y, screen_w - margin * 2, row_h,
+               tr("This book plays without Wi-Fi."));
+
+    draw_buttons(tr("Play"), ACT_PLAY_LOCAL, BTN_MAIN,
+                 tr("Delete"), ACT_DELETE_LOCAL, BTN_NORMAL);
     finish_screen();
 }
 
@@ -1386,6 +1440,7 @@ static void draw_current_screen(void)
     case SCREEN_LOCAL:     draw_local_screen();     break;
     }
 }
+
 
 /*
  * Paint a full-screen status and flush it before doing something blocking.
@@ -1403,18 +1458,16 @@ static void draw_busy(const char *msg)
      * blocked would otherwise fire whatever used to be at that spot. */
     row_count = 0;
 
-    draw_header("AudioPocketShelf");
+    draw_header("AudioPocketShelf", 0, 0);
 
-    SetFont(font_body, BLACK);
-    DrawTextRect(margin, screen_h / 2 - row_h, screen_w - margin * 2, row_h * 2,
-                 msg, ALIGN_CENTER);
+    SetFont(font_row, BLACK);
+    DrawTextRect(margin, screen_h / 2 - row_h, screen_w - margin * 2, row_h, msg,
+                 ALIGN_CENTER | VALIGN_MIDDLE);
+    SetFont(font_sub, DGRAY);
+    DrawTextRect(margin, screen_h / 2, screen_w - margin * 2, row_h,
+                 tr("The first connection can take up to a minute."), ALIGN_CENTER);
 
-    SetFont(font_hint, DGRAY);
-    DrawTextRect(margin, screen_h / 2 + row_h, screen_w - margin * 2, row_h,
-                 "This can take up to a minute on the first connection.",
-                 ALIGN_CENTER | DOTS);
-
-    FullUpdate();
+    show_screen();
 }
 
 static void fail(const char *msg)
@@ -1495,10 +1548,10 @@ static void fetch_libraries(void)
     }
     abs_log("net connect took %lums", abs_now_ms() - t0);
 
-    draw_busy("Loading libraries...");
+    draw_busy(tr("Loading libraries..."));
 
     if (abs_url_libraries(&config, url, sizeof url) == 0) {
-        fail("Server address is too long.");
+        fail(tr("Server address is too long."));
         return;
     }
 
@@ -1519,7 +1572,7 @@ static void fetch_libraries(void)
     abs_http_free(&res);
 
     if (n < 0) {
-        fail("Unexpected reply. Is that address an Audiobookshelf server?");
+        fail(tr("Unexpected reply. Is that address an Audiobookshelf server?"));
         return;
     }
 
@@ -1543,7 +1596,7 @@ static void fetch_libraries(void)
                          restore.library_name[0] ? restore.library_name
                                                  : libraries[i].name);
                 item_page = restore.page;
-                draw_busy("Restoring...");
+                draw_busy(tr("Loading books..."));
                 fetch_items();
                 return;
             }
@@ -1590,7 +1643,7 @@ static void fetch_items(void)
 
     if (abs_url_library_items(&config, current_library_id, item_page,
                               items_per_page, url, sizeof url) == 0) {
-        fail("Server address is too long.");
+        fail(tr("Server address is too long."));
         return;
     }
 
@@ -1610,7 +1663,7 @@ static void fetch_items(void)
     int n = abs_parse_items(res.data, items, MAX_ITEMS, &item_total);
     abs_http_free(&res);
 
-    if (n < 0) { fail("Could not read the book list."); return; }
+    if (n < 0) { fail(tr("Could not read the book list.")); return; }
 
     /* Server-supplied, and it feeds the page-count arithmetic. */
     if (item_total < 0) item_total = 0;
@@ -1642,7 +1695,7 @@ static void fetch_search(void)
 
     if (abs_url_search(&config, current_library_id, search_query, MAX_ITEMS,
                        url, sizeof url) == 0) {
-        fail("That search is too long.");
+        fail(tr("That search is too long."));
         return;
     }
 
@@ -1662,7 +1715,7 @@ static void fetch_search(void)
     int n = abs_parse_search_items(res.data, items, MAX_ITEMS);
     abs_http_free(&res);
 
-    if (n < 0) { fail("Could not read the search results."); return; }
+    if (n < 0) { fail(tr("Could not read the search results.")); return; }
 
     item_count = n;
     item_total = n;
@@ -1707,7 +1760,7 @@ static void fetch_detail(const char *item_id)
     if (!ready_to_request()) return;
 
     if (abs_url_item(&config, item_id, url, sizeof url) == 0) {
-        fail("Server address is too long.");
+        fail(tr("Server address is too long."));
         return;
     }
 
@@ -1727,7 +1780,7 @@ static void fetch_detail(const char *item_id)
     int parsed = abs_parse_item_detail(res.data, &detail);
     abs_http_free(&res);
 
-    if (!parsed) { fail("Could not read that book's details."); return; }
+    if (!parsed) { fail(tr("Could not read that book's details.")); return; }
 
     /*
      * Deleting a book is the native player's job, so our record can go stale.
@@ -1762,8 +1815,7 @@ static void fetch_detail(const char *item_id)
      * a second full-screen refresh for no benefit, since the fetch blocks
      * either way.
      */
-    int big_w = screen_w / 3;
-    abs_cover_get(&config, detail.id, big_w, big_w * 3 / 2, 1);
+    abs_cover_get(&config, detail.id, big_cover_w(), big_cover_h(), 1);
 
     current_screen = SCREEN_DETAIL;
     draw_current_screen();
@@ -1798,14 +1850,14 @@ static void do_sign_in(void)
     snprintf(config.server, sizeof config.server, "%s", form_server);
     abs_config_normalize_server(config.server);
 
-    if (config.server[0] == '\0') { fail("Set the server address first."); return; }
+    if (config.server[0] == '\0') { fail(tr("Set the server address first.")); return; }
     if (strncmp(config.server, "http://", 7) != 0 &&
         strncmp(config.server, "https://", 8) != 0) {
-        fail("Server must start with http:// or https://");
+        fail(tr("Server must start with http:// or https://"));
         return;
     }
-    if (form_admin_user[0] == '\0') { fail("Enter the admin username."); return; }
-    if (form_admin_pass[0] == '\0') { fail("Enter the admin password."); return; }
+    if (form_admin_user[0] == '\0') { fail(tr("Enter the admin name.")); return; }
+    if (form_admin_pass[0] == '\0') { fail(tr("Enter the admin password.")); return; }
 
     /* The caller already painted "Connecting to Wi-Fi...". */
     char neterr[192];
@@ -1817,13 +1869,13 @@ static void do_sign_in(void)
     }
     abs_log("net connect took %lums", abs_now_ms() - t0);
 
-    draw_busy("Signing in...");
+    draw_busy(tr("Signing in..."));
 
     /* --- 1. log in ------------------------------------------------------- */
     if (abs_url_login(&config, url, sizeof url) == 0 ||
         abs_build_login_body(form_admin_user, form_admin_pass,
                              body, sizeof body) == 0) {
-        fail("Could not build the sign-in request.");
+        fail(tr("Out of memory."));
         return;
     }
 
@@ -1835,14 +1887,14 @@ static void do_sign_in(void)
 
     if (res.status == 401 || res.status == 403) {
         abs_http_free(&res);
-        fail("Server rejected that username or password.");
+        fail(tr("Server rejected that username or password."));
         return;
     }
     if (res.status >= 400) {
         long st = res.status;
         abs_http_free(&res);
         char msg[128];
-        snprintf(msg, sizeof msg, "Sign-in failed (HTTP %ld).", st);
+        snprintf(msg, sizeof msg, tr("Sign-in failed (HTTP %ld)."), st);
         fail(msg);
         return;
     }
@@ -1852,11 +1904,11 @@ static void do_sign_in(void)
     abs_http_free(&res);
 
     if (!parsed) {
-        fail("Signed in, but the reply had no access token.");
+        fail(tr("Signed in, but the reply had no access token."));
         return;
     }
     abs_log("signed in as %s", form_admin_user);
-    draw_busy("Creating API key...");
+    draw_busy(tr("Creating API key..."));
 
     /* --- 2. resolve which user the key is for ---------------------------- */
     const char *target_id = self_id;
@@ -1865,7 +1917,7 @@ static void do_sign_in(void)
 
     if (want_other) {
         if (abs_url_users(&config, url, sizeof url) == 0) {
-            fail("Server address is too long.");
+            fail(tr("Server address is too long."));
             return;
         }
 
@@ -1874,16 +1926,15 @@ static void do_sign_in(void)
 
         if (res.status == 403) {
             abs_http_free(&res);
-            fail("That account is not an admin, so it cannot create keys for "
-                 "other users. Leave 'Create key for' blank to make one for "
-                 "yourself.");
+            fail(tr("That account is not an admin, so it cannot create keys for "
+                    "other users. Leave the listener empty to use the same account."));
             return;
         }
         if (res.status >= 400) {
             long st = res.status;
             abs_http_free(&res);
             char msg[128];
-            snprintf(msg, sizeof msg, "Could not list users (HTTP %ld).", st);
+            snprintf(msg, sizeof msg, tr("Could not list users (HTTP %ld)."), st);
             fail(msg);
             return;
         }
@@ -1891,12 +1942,12 @@ static void do_sign_in(void)
         int n = abs_parse_users(res.data, users, MAX_USERS);
         abs_http_free(&res);
 
-        if (n <= 0) { fail("Could not read the user list."); return; }
+        if (n <= 0) { fail(tr("Could not read the user list.")); return; }
 
         const char *found = find_user_id(form_target_user, n);
         if (found == NULL) {
             char msg[256];
-            snprintf(msg, sizeof msg, "No user called \"%s\" on this server.",
+            snprintf(msg, sizeof msg, tr("No user called \"%s\" on this server."),
                      form_target_user);
             fail(msg);
             return;
@@ -1911,7 +1962,7 @@ static void do_sign_in(void)
 
     if (abs_url_api_keys(&config, url, sizeof url) == 0 ||
         abs_build_api_key_body(key_name, target_id, body, sizeof body) == 0) {
-        fail("Could not build the key request.");
+        fail(tr("Out of memory."));
         return;
     }
 
@@ -1920,8 +1971,8 @@ static void do_sign_in(void)
 
     if (res.status == 403) {
         abs_http_free(&res);
-        fail("Not allowed to create a key for that account. Creating one for "
-             "the root user requires signing in as root.");
+        fail(tr("Not allowed to create a key for that account. Creating one for "
+             "the root user requires signing in as root."));
         return;
     }
     if (res.status >= 400) {
@@ -1929,7 +1980,7 @@ static void do_sign_in(void)
         abs_http_free(&res);
         char msg[160];
         snprintf(msg, sizeof msg,
-                 "Could not create key (HTTP %ld). Admin rights are required.", st);
+                 tr("Could not create key (HTTP %ld). Admin rights are required."), st);
         fail(msg);
         return;
     }
@@ -1939,8 +1990,8 @@ static void do_sign_in(void)
     abs_http_free(&res);
 
     if (!parsed) {
-        fail("Key created, but the server did not return it. Check the API "
-             "Keys page on the server.");
+        fail(tr("Key created, but the server did not return it. Check the API "
+             "Keys page on the server."));
         return;
     }
 
@@ -1949,7 +2000,7 @@ static void do_sign_in(void)
     memset(access_token, 0, sizeof access_token);
 
     if (!config_save()) {
-        fail("Got a key but could not save it to the device.");
+        fail(tr("Got a key but could not save it to the device."));
         return;
     }
 
@@ -2140,15 +2191,13 @@ static void sync_progress(void)
 
     if (failed > 0) {
         snprintf(status_message, sizeof status_message,
-                 "Progress for %d book%s could not be sent. Next time.",
-                 failed, failed == 1 ? "" : "s");
+                 tr("Progress not sent, will be next time. Books: %d"), failed);
     } else if (pushed > 0) {
         snprintf(status_message, sizeof status_message,
-                 "Synced progress for %d book%s.", pushed, pushed == 1 ? "" : "s");
+                 tr("Progress sent. Books: %d"), pushed);
     } else if (checked > 0) {
         snprintf(status_message, sizeof status_message,
-                 "Progress up to date (%d book%s checked).",
-                 checked, checked == 1 ? "" : "s");
+                 tr("Progress is up to date. Books: %d"), checked);
     }
 }
 
@@ -2163,8 +2212,8 @@ static void conflict_cb(void)
         mark_synced(c->item_id, c->local);
         manifest_save();
     } else {
-        Message(ICON_WARNING, "Not sent",
-                "The position could not be sent. The app will ask again next time.",
+        Message(ICON_WARNING, tr("Not sent"),
+                tr("The position could not be sent. The app will ask again next time."),
                 3000);
     }
     ask_next_conflict();
@@ -2190,15 +2239,15 @@ static void ask_next_conflict(void)
     char here[32], there[32];
     abs_format_duration(c->local, here, sizeof here);
     abs_format_duration(c->server, there, sizeof there);
-    if (c->finished) snprintf(there, sizeof there, "finished");
+    if (c->finished) snprintf(there, sizeof there, "%s", tr("Finished"));
 
     snprintf(text, sizeof text,
-             "%s\n\nOn the server: %s\nOn this reader: %s\n\n"
-             "Another device is further on. Which position should the server keep?",
+             tr("%s\n\nOn the server: %s\nOn this reader: %s\n\n"
+                "Another device is further on. Which position should the server keep?"),
              c->title, there, here);
 
     dialog_open = 1;
-    Dialog(ICON_QUESTION, "Listening position", text, "Server", "This reader",
+    Dialog(ICON_QUESTION, tr("Listening position"), text, tr("Server"), tr("This reader"),
            conflict_answered);
 }
 
@@ -2213,11 +2262,7 @@ static void sync_cb(void)
      * change one line of text.
      */
     if (current_screen == SCREEN_LIBRARIES && status_message[0] && row_count > 0) {
-        FillArea(0, status_y, screen_w, row_h / 2, WHITE);
-        SetFont(font_hint, DGRAY);
-        DrawTextRect(margin, status_y, screen_w - margin * 2, row_h / 2,
-                     status_message, ALIGN_LEFT | DOTS);
-        PartialUpdate(0, status_y, screen_w, row_h / 2);
+        draw_status(1);
     }
 
     ask_next_conflict();
@@ -2254,7 +2299,7 @@ static void defer_items(const char *busy_message)
 static void defer_detail(const char *item_id)
 {
     snprintf(pending_item_id, sizeof pending_item_id, "%s", item_id);
-    draw_busy("Loading book...");
+    draw_busy(tr("Loading book..."));
     SetWeakTimer("abs_detail", fetch_detail_cb, 200);
 }
 
@@ -2280,7 +2325,7 @@ static void search_entered(char *text)
     if (text == NULL || text[0] == '\0') return;   /* cancelled or empty */
 
     snprintf(search_query, sizeof search_query, "%s", search_input);
-    draw_busy("Searching...");
+    draw_busy(tr("Searching..."));
     SetWeakTimer("abs_search", search_cb, 200);
 }
 
@@ -2331,6 +2376,12 @@ static void go_back(void)
         draw_current_screen();
         break;
     case SCREEN_ITEMS:
+        if (search_query[0]) {              /* first back to the whole list */
+            search_query[0] = '\0';
+            item_page = 0;
+            defer_items(tr("Loading books..."));
+            break;
+        }
         current_screen = SCREEN_LIBRARIES;
         draw_current_screen();
         break;
@@ -2427,7 +2478,7 @@ static int turn_page(int step)
             draw_current_screen();
             start_cover_loading();
         } else {
-            defer_items("Loading...");
+            defer_items(tr("Loading books..."));
         }
         return 1;
 
@@ -2597,8 +2648,8 @@ static void delete_answered(int button)
     if (e == NULL) return;
 
     if (!delete_files(e->dir)) {
-        Message(ICON_WARNING, "Not deleted",
-                "The files of this book could not be deleted.", 3000);
+        Message(ICON_WARNING, tr("Not deleted"),
+                tr("The files of this book could not be deleted."), 3000);
         return;
     }
 
@@ -2619,7 +2670,7 @@ static void ask_delete(const char *item_id)
     if (e == NULL || dialog_open) return;
 
     if (abs_dl_status_get()->state == DL_RUNNING && strcmp(dl_entry.dir, e->dir) == 0) {
-        Message(ICON_WARNING, "Not now", "This book is being downloaded.", 3000);
+        Message(ICON_WARNING, tr("Not now"), tr("This book is being downloaded."), 3000);
         return;
     }
 
@@ -2633,13 +2684,17 @@ static void ask_delete(const char *item_id)
                  abs_sync_should_push(local_position(e), e->synced_pos);
 
     snprintf(text, sizeof text,
-             "%s\n\nThis frees %s on the reader. The book stays on the server.%s",
-             e->title, size,
-             unsent ? "\n\nYour latest listening position has not been sent to "
-                      "the server yet and would be lost." : "");
+             tr("%s\n\nThis frees %s on the reader. The book stays on the server."),
+             e->title, size);
+    if (unsent) {
+        size_t n = strlen(text);
+        snprintf(text + n, sizeof text - n, "\n\n%s",
+                 tr("Your latest listening position has not been sent to the "
+                    "server yet and would be lost."));
+    }
 
     dialog_open = 1;
-    Dialog(ICON_QUESTION, "Delete from the reader?", text, "Cancel", "Delete",
+    Dialog(ICON_QUESTION, tr("Delete from the reader?"), text, tr("Cancel"), tr("Delete"),
            delete_answered);
 }
 
@@ -2654,7 +2709,7 @@ static void update_failed(const char *what, const char *why)
 {
     abs_log("update: %s: %s", what, why);
     draw_current_screen();
-    Message(ICON_WARNING, "Update", what, 5000);
+    Message(ICON_WARNING, tr("Update"), what, 5000);
 }
 
 static void update_done(int button)
@@ -2676,18 +2731,18 @@ static void install_update_cb(void)
     unlink(UPDATE_ZIP);
 
     if (!loaded) {
-        update_failed("The new version could not be downloaded.", error);
+        update_failed(tr("The new version could not be downloaded."), error);
     } else if (!right) {
-        update_failed("The downloaded file is damaged. Try again later.", sha);
+        update_failed(tr("The downloaded file is damaged. Try again later."), sha);
     } else if (!installed) {
-        update_failed("The new version could not be installed.", error);
+        update_failed(tr("The new version could not be installed."), error);
     } else {
         abs_log("update: %s installed", release.version);
         draw_current_screen();
         dialog_open = 1;                    /* for good: the app closes */
-        Dialog(ICON_INFORMATION, "Update",
-               "The new version is installed. The app will close now, "
-               "then open it again.", "OK", NULL, update_done);
+        Dialog(ICON_INFORMATION, tr("Update"),
+               tr("The new version is installed. The app will close now, "
+                  "then open it again."), "OK", NULL, update_done);
     }
 }
 
@@ -2695,7 +2750,7 @@ static void update_answered(int button)
 {
     dialog_open = 0;
     if (button != 2) return;
-    draw_busy("Downloading the new version...");
+    draw_busy(tr("Downloading the new version..."));
     SetWeakTimer("abs_update", install_update_cb, 200);
 }
 
@@ -2705,7 +2760,7 @@ static void check_update_cb(void)
     char error[200] = "";
 
     if (!abs_net_connect(error, sizeof error)) {
-        update_failed("There is no connection to the internet.", error);
+        update_failed(tr("There is no connection to the internet."), error);
         return;
     }
 
@@ -2714,7 +2769,7 @@ static void check_update_cb(void)
     free(json);
 
     if (!found) {
-        update_failed("The list of versions could not be loaded.",
+        update_failed(tr("The list of versions could not be loaded."),
                       error[0] ? error : "no release in the reply");
         return;
     }
@@ -2722,14 +2777,14 @@ static void check_update_cb(void)
     abs_log("update: newest %s, installed %s", release.version, ABS_CLIENT_VERSION);
     draw_current_screen();
     if (abs_version_compare(release.version, ABS_CLIENT_VERSION) <= 0) {
-        Message(ICON_INFORMATION, "Update", "You have the newest version.", 5000);
+        Message(ICON_INFORMATION, tr("Update"), tr("You have the newest version."), 5000);
         return;
     }
 
-    snprintf(text, sizeof text, "There is a new version: %s\nYou have: %s",
+    snprintf(text, sizeof text, tr("There is a new version: %s\nYou have: %s"),
              release.version, ABS_CLIENT_VERSION);
     dialog_open = 1;
-    Dialog(ICON_QUESTION, "Update", text, "Later", "Install", update_answered);
+    Dialog(ICON_QUESTION, tr("Update"), text, tr("Later"), tr("Install"), update_answered);
 }
 
 /* Running this far means the version works; the previous one can go. */
@@ -2742,28 +2797,28 @@ static void handle_action(int action)
 {
     switch (action) {
     case ACT_EDIT_SERVER:
-        OpenKeyboard("Server address", form_server, sizeof form_server - 1,
+        OpenKeyboard(tr("Server address"), form_server, sizeof form_server - 1,
                      KBD_URL, server_entered);
         break;
 
     case ACT_EDIT_ADMIN_USER:
-        OpenKeyboard("Admin username", form_admin_user,
+        OpenKeyboard(tr("Admin name"), form_admin_user,
                      sizeof form_admin_user - 1, KBD_NORMAL, admin_user_entered);
         break;
 
     case ACT_EDIT_ADMIN_PASS:
-        OpenKeyboard("Admin password", form_admin_pass,
+        OpenKeyboard(tr("Admin password"), form_admin_pass,
                      sizeof form_admin_pass - 1, KBD_PASSWORD, admin_pass_entered);
         break;
 
     case ACT_EDIT_TARGET_USER:
-        OpenKeyboard("Create key for (blank = yourself)", form_target_user,
+        OpenKeyboard(tr("Listener (empty = the same account)"), form_target_user,
                      sizeof form_target_user - 1, KBD_NORMAL, target_user_entered);
         break;
 
     case ACT_SIGN_IN:
         /* Same rule as every other request: never from inside a handler. */
-        draw_busy("Connecting to Wi-Fi...");
+        draw_busy(tr("Connecting to Wi-Fi..."));
         SetWeakTimer("abs_signin", do_sign_in_cb, 200);
         break;
 
@@ -2788,8 +2843,8 @@ static void handle_action(int action)
 
         char dir[ABS_MAX_DIR];
         if (abs_manifest_dir_for(detail.author, detail.title, dir, sizeof dir) == 0) {
-            Message(ICON_WARNING, "Cannot download",
-                    "That book's title is too long for a folder name.", 3000);
+            Message(ICON_WARNING, tr("Cannot download"),
+                    tr("That book's title is too long for a folder name."), 3000);
             break;
         }
 
@@ -2822,8 +2877,8 @@ static void handle_action(int action)
         if (have == NULL) break;
 
         if (detail.track_count == 0) {
-            Message(ICON_WARNING, "Nothing to play",
-                    "This book has no audio files.", 3000);
+            Message(ICON_WARNING, tr("Nothing to play"),
+                    tr("This book has no audio files."), 3000);
             break;
         }
 
@@ -2841,8 +2896,8 @@ static void handle_action(int action)
         if (have == NULL) break;
 
         if (!first_audio_file(have->dir, path, sizeof path)) {
-            Message(ICON_WARNING, "Nothing to play",
-                    "The files of this book are gone.", 3000);
+            Message(ICON_WARNING, tr("Nothing to play"),
+                    tr("The files of this book are gone."), 3000);
             break;
         }
         play_file(path);
@@ -2864,7 +2919,7 @@ static void handle_action(int action)
         break;
 
     case ACT_CONNECT:
-        draw_busy("Connecting to Wi-Fi...");
+        draw_busy(tr("Connecting to Wi-Fi..."));
         SetWeakTimer("abs_autofetch", autofetch_cb, 200);
         break;
 
@@ -2872,30 +2927,24 @@ static void handle_action(int action)
         config.no_sync = !config.no_sync;
         if (!config_save()) {
             config.no_sync = !config.no_sync;
-            Message(ICON_WARNING, "Not saved", "The setting could not be saved.", 3000);
+            Message(ICON_WARNING, tr("Not saved"), tr("The setting could not be saved."), 3000);
         }
         draw_current_screen();
         break;
 
     case ACT_UPDATE:
         if (abs_dl_status_get()->state == DL_RUNNING) {
-            Message(ICON_WARNING, "Not now", "A book is being downloaded.", 3000);
+            Message(ICON_WARNING, tr("Not now"), tr("A book is being downloaded."), 3000);
             break;
         }
-        draw_busy("Looking for a new version...");
+        draw_busy(tr("Looking for a new version..."));
         SetWeakTimer("abs_update", check_update_cb, 200);
         break;
 
     case ACT_SEARCH:
         search_input[0] = '\0';
-        OpenKeyboard("Search this library", search_input,
+        OpenKeyboard(tr("Search this library"), search_input,
                      sizeof search_input - 1, KBD_NORMAL, search_entered);
-        break;
-
-    case ACT_CLEAR_SEARCH:
-        search_query[0] = '\0';
-        item_page = 0;
-        defer_items("Loading books...");
         break;
 
     case ACT_PREV_PAGE:
@@ -2915,6 +2964,10 @@ static void handle_action(int action)
 
     case ACT_GO_BACK:
         go_back();
+        break;
+
+    case ACT_EXIT:
+        CloseApp();
         break;
 
     default:
@@ -2937,10 +2990,30 @@ static void handle_action(int action)
                          libraries[i].name);
                 item_page = 0;
                 search_query[0] = '\0';
-                defer_items("Loading books...");
+                defer_items(tr("Loading books..."));
             }
         }
         break;
+    }
+}
+
+/*
+ * Show that the tap was noticed, then act. The picture in memory is put back
+ * at once, because a keyboard or a dialog may keep a copy of it.
+ */
+static void press_row(int i)
+{
+    const hit_row r = rows[i];              /* a copy: the action may repaint */
+    int before = paints;
+
+    if (can_pick(i)) {
+        InvertAreaBW(r.x, r.y, r.w, r.h);
+        PartialUpdate(r.x, r.y, r.w, r.h);
+        InvertAreaBW(r.x, r.y, r.w, r.h);
+    }
+    handle_action(r.action);
+    if (can_pick_action(r.action) && paints == before && r.action != ACT_EXIT) {
+        PartialUpdate(r.x, r.y, r.w, r.h);
     }
 }
 
@@ -2949,7 +3022,7 @@ static void handle_tap(int x, int y)
     for (int i = 0; i < row_count; i++) {
         if (x >= rows[i].x && x < rows[i].x + rows[i].w &&
             y >= rows[i].y && y < rows[i].y + rows[i].h) {
-            handle_action(rows[i].action);
+            press_row(i);
             return;
         }
     }
@@ -2959,16 +3032,16 @@ static void handle_tap(int x, int y)
 
 static void open_fonts(void)
 {
-    font_title = OpenFont("default", screen_h / 30, 1);
-    font_body  = OpenFont("default", screen_h / 40, 1);
-    font_hint  = OpenFont("default", screen_h / 52, 1);
+    font_title = OpenFont(DEFAULTFONTB, screen_h / 25, 1);
+    font_row   = OpenFont(DEFAULTFONT, screen_h / 34, 1);
+    font_sub   = OpenFont(DEFAULTFONT, screen_h / 42, 1);
 }
 
 static void close_fonts(void)
 {
     if (font_title) { CloseFont(font_title); font_title = NULL; }
-    if (font_body)  { CloseFont(font_body);  font_body  = NULL; }
-    if (font_hint)  { CloseFont(font_hint);  font_hint  = NULL; }
+    if (font_row)   { CloseFont(font_row);   font_row   = NULL; }
+    if (font_sub)   { CloseFont(font_sub);   font_sub   = NULL; }
 }
 
 /*
@@ -3038,24 +3111,9 @@ static int main_handler(int type, int par1, int par2)
 
     switch (type) {
     case EVT_INIT:
-        screen_w = ScreenWidth();
-        screen_h = ScreenHeight();
-        margin   = screen_w / 20;
-        row_h    = screen_h / 15;
-        header_h = screen_h / 12;
-
-        /* Fill the space between header and pager, leaving room for both.
-         * Must be non-zero: the server treats limit=0 as "no limit" and would
-         * return the entire library in one response. */
-        items_per_page = (screen_h - header_h - row_h * 3) / row_h;
-        if (items_per_page < 4) items_per_page = 4;
-        if (items_per_page > MAX_ITEMS) items_per_page = MAX_ITEMS;
-
-        /* Cover thumbnails sit inside a list row, at book proportions.
-         * These were previously left at zero, which disabled list covers and
-         * the whole progressive-loading path along with them. */
-        cover_h = row_h - row_h / 8;
-        cover_w = cover_h * 2 / 3;
+        abs_set_language(currentLang());
+        SetPanelType(PANEL_ENABLED);        /* before anything is measured */
+        set_geometry();
 
         {
             unsigned long t = abs_now_ms();
@@ -3064,7 +3122,8 @@ static int main_handler(int type, int par1, int par2)
             abs_log("fonts opened in %lums", abs_now_ms() - t);
 
             t = abs_now_ms();
-            abs_log("start: %dx%d, %s", screen_w, screen_h, GetDeviceModel());
+            abs_log("%s: %dx%d, panel %d, %s, language %s", abs_version_string(),
+                    screen_w, screen_h, PanelHeight(), GetDeviceModel(), currentLang());
             adopt_old_data();
             config_load();
             abs_covers_init();
@@ -3095,7 +3154,7 @@ static int main_handler(int type, int par1, int par2)
          * immediately, and do the real work from a timer on the next turn
          * of the event loop. */
         if (autofetch) {
-            draw_busy("Connecting to Wi-Fi...");
+            draw_busy(tr("Connecting to Wi-Fi..."));
         } else {
             draw_current_screen();
         }

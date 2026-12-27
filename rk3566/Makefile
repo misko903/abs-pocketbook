@@ -26,7 +26,7 @@ BUILD_ID := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)$(shell  
 
 # Signed char as in the other build. 64-bit files: the storage may have file
 # numbers for which a 32-bit readdir() or stat() fails.
-CFLAGS = -Wall -Wextra -O2 -std=gnu99 -fsigned-char -D_FILE_OFFSET_BITS=64 \
+CFLAGS = -Wall -Wextra -Werror=implicit-function-declaration -O2 -std=gnu99 -fsigned-char -D_FILE_OFFSET_BITS=64 \
          -DABS_BUILD_ID=\"$(BUILD_ID)\" -Isrc -isystem $(OUT)/include
 
 .PHONY: all check FORCE

@@ -26,7 +26,7 @@ OBJ      = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRC))
 # uncommitted changes, so the stamp does not fully describe the binary.
 BUILD_ID := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)$(shell     git diff --quiet HEAD 2>/dev/null || echo +)
 
-CFLAGS = -Wall -Wextra -O2 -std=gnu99 \
+CFLAGS = -Wall -Wextra -Werror=implicit-function-declaration -O2 -std=gnu99 \
          -DABS_BUILD_ID=\"$(BUILD_ID)\" \
          -Isrc \
          -I$(SYSROOT)/usr/local/include \
@@ -77,6 +77,7 @@ FORCE:
 # Run these on macOS directly: make test
 HOST_CC ?= cc
 test:
+	python3 scripts/check-texts.py
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -Wall -Wextra -std=gnu99 -Isrc -DABS_BUILD_ID=\"test\" \
 		tests/test_core.c $(CORE_SRC) $(VENDOR_SRC) -o $(BUILD_DIR)/test_core

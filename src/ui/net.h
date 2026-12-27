@@ -5,6 +5,8 @@
 
 #include "core/config.h"
 
+#include <curl/curl.h>
+
 /* A response body accumulated in memory. Free with abs_http_free. */
 typedef struct {
     char  *data;    /* NUL-terminated */
@@ -20,6 +22,9 @@ typedef struct {
  * NULL). Safe to call repeatedly -- it checks first and only dials if needed.
  */
 int abs_net_connect(char *err, size_t err_size);
+
+/* What went wrong with a transfer, in the language of the reader. */
+const char *abs_curl_message(CURLcode rc);
 
 /*
  * GET `url` with the config's bearer token.

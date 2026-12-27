@@ -7,6 +7,7 @@
 
 #include "core/abs_api.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/paths.h"
 #include "core/manifest.h"
 #include "core/state.h"
@@ -358,14 +359,23 @@ static void test_format(void)
 
     printf("formatting:\n");
 
-    abs_format_duration(12240, buf, sizeof buf);   check_str("3h 24m", buf, "3h 24m");
-    abs_format_duration(2820, buf, sizeof buf);    check_str("47m", buf, "47m");
-    abs_format_duration(38, buf, sizeof buf);      check_str("38s", buf, "38s");
+    abs_format_duration(12240, buf, sizeof buf);   check_str("3 h 24 min", buf, "3 h 24 min");
+    abs_format_duration(2820, buf, sizeof buf);    check_str("47 min", buf, "47 min");
+    abs_format_duration(38, buf, sizeof buf);      check_str("38 s", buf, "38 s");
     abs_format_duration(0, buf, sizeof buf);       check_str("zero", buf, "--");
     abs_format_duration(-5, buf, sizeof buf);      check_str("negative", buf, "--");
     /* Rounding must not produce "3h 60m". */
-    abs_format_duration(3599.7, buf, sizeof buf);  check_str("rounds to 1h", buf, "1h 0m");
+    abs_format_duration(3599.7, buf, sizeof buf);  check_str("rounds to 1h", buf, "1 h 0 min");
 
+    abs_set_language("sk_SK");
+    abs_format_size(1503238553LL, buf, sizeof buf); check_str("GB in Slovak", buf, "1,4 GB");
+    check_str("Slovak", tr("Exit"), "Ukončiť");
+    check_str("text without a translation", tr("no such text"), "no such text");
+    abs_set_language("CZ");
+    check_str("country instead of language", tr("Exit"), "Ukončit");
+    abs_set_language("xx");
+    check_str("unknown language", tr("Exit"), "Exit");
+    abs_set_language(NULL);
     abs_format_size(1503238553LL, buf, sizeof buf); check_str("GB", buf, "1.4 GB");
     abs_format_size(327155712LL, buf, sizeof buf);  check_str("MB", buf, "312 MB");
     abs_format_size(0, buf, sizeof buf);            check_str("no size", buf, "--");
@@ -429,7 +439,7 @@ static void test_parse_items(void)
     /* An item with no media should still list rather than vanish. */
     check_int("bare item", abs_parse_items("{\"results\":[{\"id\":\"li_3\"}],\"total\":1}",
                                            items, 8, &total), 1);
-    check_str("untitled fallback", items[0].title, "(untitled)");
+    check_str("untitled fallback", items[0].title, "Untitled");
 
     check_int("no id skipped",
               abs_parse_items("{\"results\":[{\"media\":{}}],\"total\":1}", items, 8, NULL), 0);

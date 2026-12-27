@@ -1,4 +1,5 @@
 #include "core/config.h"
+#include "core/i18n.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -112,9 +113,9 @@ const char *abs_config_status_message(abs_config_status status)
 {
     switch (status) {
     case ABS_CONFIG_OK:          return NULL;
-    case ABS_CONFIG_NO_SERVER:   return "No server address set.";
-    case ABS_CONFIG_NO_TOKEN:    return "No API key set.";
-    case ABS_CONFIG_BAD_SCHEME:  return "Server must start with http:// or https://";
+    case ABS_CONFIG_NO_SERVER:   return tr("No server address set.");
+    case ABS_CONFIG_NO_TOKEN:    return tr("This reader is not signed in yet.");
+    case ABS_CONFIG_BAD_SCHEME:  return tr("Server must start with http:// or https://");
     }
-    return "Unknown configuration error.";
+    return tr("This reader is not signed in yet.");
 }

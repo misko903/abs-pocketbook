@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "core/abs_api.h"
+#include "core/i18n.h"
 #include "ui/log.h"
 
 #define ABS_HTTP_TIMEOUT_S      30L
@@ -52,13 +53,35 @@ int abs_net_connect(char *err, size_t err_size)
         const char *msg = NetError(rc);
         abs_log("NetConnect failed: %d (%s)", rc, msg ? msg : "?");
         if (err != NULL && err_size > 0) {
-            snprintf(err, err_size, "%s", msg ? msg : "Could not connect to Wi-Fi.");
+            snprintf(err, err_size, "%s", msg ? msg : tr("Could not connect to Wi-Fi."));
         }
         return 0;
     }
 
     abs_log("network up");
     return 1;
+}
+
+/* What went wrong, for the user; the log gets the words of curl. */
+const char *abs_curl_message(CURLcode rc)
+{
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_HOST:
+        return tr("The address of the server was not found.");
+    case CURLE_COULDNT_CONNECT:
+        return tr("The server cannot be reached.");
+    case CURLE_OPERATION_TIMEDOUT:
+        return tr("The server did not answer in time.");
+#if CURLE_SSL_CACERT != CURLE_PEER_FAILED_VERIFICATION
+    case CURLE_SSL_CACERT:
+#endif
+    case CURLE_PEER_FAILED_VERIFICATION:
+        /* Overwhelmingly the self-hosted case: name the fix, not the errno. */
+        return tr("Certificate not trusted. For a self-signed server, set "
+                  "insecure=1 in abs_client.cfg.");
+    default:
+        return tr("The connection was interrupted.");
+    }
 }
 
 /*
@@ -73,7 +96,7 @@ static int http_request(const abs_config *cfg, const char *url, const char *body
 
     CURL *curl = curl_easy_init();
     if (curl == NULL) {
-        snprintf(res->error, sizeof res->error, "Could not initialise HTTP client.");
+        snprintf(res->error, sizeof res->error, "%s", tr("Out of memory."));
         return 0;
     }
 
@@ -139,16 +162,11 @@ static int http_request(const abs_config *cfg, const char *url, const char *body
 
     if (rc != CURLE_OK) {
         if (ctx.overflowed) {
-            snprintf(res->error, sizeof res->error, "Response too large.");
-        } else if (rc == CURLE_SSL_CACERT || rc == CURLE_PEER_FAILED_VERIFICATION) {
-            /* Overwhelmingly the self-hosted case: name the fix, not the errno. */
-            snprintf(res->error, sizeof res->error,
-                     "Certificate not trusted. For a self-signed server, set "
-                     "insecure=1 in abs_client.cfg.");
+            snprintf(res->error, sizeof res->error, "%s", tr("The reply is too large."));
         } else {
-            snprintf(res->error, sizeof res->error, "%s", curl_easy_strerror(rc));
+            snprintf(res->error, sizeof res->error, "%s", abs_curl_message(rc));
         }
-        abs_log("curl failed: %d (%s)", rc, res->error);
+        abs_log("curl failed: %d (%s)", rc, curl_easy_strerror(rc));
         abs_http_free(res);
         return 0;
     }
@@ -159,7 +177,7 @@ static int http_request(const abs_config *cfg, const char *url, const char *body
 header_failure:
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-    snprintf(res->error, sizeof res->error, "Out of memory building the request.");
+    snprintf(res->error, sizeof res->error, "%s", tr("Out of memory."));
     return 0;
 }
 
@@ -269,16 +287,16 @@ int abs_http_fetch_file(const char *url, const char *ca, const char *path,
 const char *abs_http_status_message(long status)
 {
     if (status == 401 || status == 403) {
-        return "Server rejected the API key.";
+        return tr("The server rejected the key of this reader.");
     }
     if (status == 404) {
-        return "Not found. Check the server address.";
+        return tr("Not found. Check the server address.");
     }
     if (status >= 500) {
-        return "The server reported an error.";
+        return tr("The server reported an error.");
     }
     if (status >= 400) {
-        return "The server refused the request.";
+        return tr("The server refused the request.");
     }
     return NULL;
 }

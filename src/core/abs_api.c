@@ -1,5 +1,6 @@
 #include "core/abs_api.h"
 #include "core/paths.h"
+#include "core/i18n.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -342,7 +343,7 @@ static int item_from_json(const cJSON *entry, abs_item *item)
     }
 
     if (item->title[0] == '\0') {
-        snprintf(item->title, sizeof item->title, "%s", "(untitled)");
+        snprintf(item->title, sizeof item->title, "%s", tr("Untitled"));
     }
     return 1;
 }
@@ -577,7 +578,7 @@ int abs_parse_item_detail(const char *json, abs_item_detail *out)
     }
 
     if (out->title[0] == '\0') {
-        snprintf(out->title, sizeof out->title, "%s", "(untitled)");
+        snprintf(out->title, sizeof out->title, "%s", tr("Untitled"));
     }
 
     cJSON_Delete(root);
@@ -600,11 +601,11 @@ void abs_format_duration(double seconds, char *out, size_t out_size)
     long mins  = (total % 3600) / 60;
 
     if (hours > 0) {
-        snprintf(out, out_size, "%ldh %ldm", hours, mins);
+        snprintf(out, out_size, "%ld h %ld min", hours, mins);
     } else if (mins > 0) {
-        snprintf(out, out_size, "%ldm", mins);
+        snprintf(out, out_size, "%ld min", mins);
     } else {
-        snprintf(out, out_size, "%lds", total);
+        snprintf(out, out_size, "%ld s", total);
     }
 }
 
@@ -623,6 +624,8 @@ void abs_format_size(long long bytes, char *out, size_t out_size)
     /* Compare against the rounded value, or 1073741823 bytes prints "1024 MB". */
     if (mb >= 1023.5) {
         snprintf(out, out_size, "%.1f GB", gb);
+        char *point = strchr(out, '.');
+        if (point != NULL) *point = tr(".")[0];    /* 1,4 GB in most languages */
     } else if (mb >= 1.0) {
         snprintf(out, out_size, "%.0f MB", mb);
     } else {
