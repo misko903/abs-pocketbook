@@ -68,8 +68,8 @@ $(OUT)/stubs/lib%.so: rk3566/%.txt
 # unchanged amalgamation 3.46.1. The other build uses the library in the SDK.
 SQLITE_URL = https://raw.githubusercontent.com/mattn/go-sqlite3/v1.14.24
 $(OUT)/include/sqlite3.h: $(OUT)/include/inkview.h
-	curl -fsSL -o $(OUT)/sqlite3.c $(SQLITE_URL)/sqlite3-binding.c
-	curl -fsSL -o $@.new $(SQLITE_URL)/sqlite3-binding.h
+	curl -fsSL --retry 5 --retry-delay 3 -o $(OUT)/sqlite3.c $(SQLITE_URL)/sqlite3-binding.c
+	curl -fsSL --retry 5 --retry-delay 3 -o $@.new $(SQLITE_URL)/sqlite3-binding.h
 	echo "955d1499fc1ca2b5419065a7be5a7f0f8e05291e9f04296796e9ab788129ef09  $(OUT)/sqlite3.c" | sha256sum -c -
 	echo "ae1e3c0b7832b7ce4fdf5b688c9cb94b719156b807cfca3a83db93330af8bd88  $@.new" | sha256sum -c -
 	mv $@.new $@
