@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "core/abs_api.h"
+#include "core/manifest.h"
 #include "core/paths.h"
 #include "ui/log.h"
 #include "ui/net.h"
@@ -394,5 +395,28 @@ ibitmap *abs_cover_get(const abs_config *cfg, const char *item_id,
     }
 
     mem_store(item_id, w, h, bmp);
+    return bmp;
+}
+
+ibitmap *abs_cover_get_saved(const abs_config *cfg, const char *item_id,
+                             const char *dir, int w, int h)
+{
+    static const char *const names[] = { "cover.jpg", "cover.png" };
+
+    ibitmap *bmp = abs_cover_get(cfg, item_id, w, h, 0);
+    if (bmp != NULL || item_id == NULL || item_id[0] == '\0') return bmp;
+
+    for (size_t i = 0; bmp == NULL && i < sizeof names / sizeof *names; i++) {
+        char path[ABS_MAX_DIR + 16];
+        size_t len = 0;
+
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        unsigned char *bytes = read_file(path, &len);
+        if (bytes == NULL) continue;
+        bmp = decode_to_bitmap(bytes, len, w, h);
+        free(bytes);
+    }
+
+    if (bmp != NULL) mem_store(item_id, w, h, bmp);
     return bmp;
 }

@@ -8,7 +8,7 @@ SDK_PATH  = $(SDK_ROOT)/usr
 SYSROOT   = $(SDK_PATH)/arm-obreey-linux-gnueabi/sysroot
 CC        = $(SDK_PATH)/bin/arm-obreey-linux-gnueabi-gcc
 
-APP_NAME  = ABSClient.app
+APP_NAME  = audiopocketshelf-allwinner
 BUILD_DIR = build
 
 CORE_SRC   = $(wildcard src/core/*.c)
@@ -42,7 +42,7 @@ LDFLAGS = -L$(SYSROOT)/usr/local/lib \
           $(SYSROOT)/usr/lib/libsqlite3.a \
           -lpthread -lm -ldl
 
-.PHONY: all clean test spike release fuzz FORCE
+.PHONY: all clean test spike fuzz FORCE
 
 all: $(BUILD_DIR)/$(APP_NAME)
 
@@ -59,7 +59,7 @@ $(BUILD_DIR)/$(SPIKE_NAME): spike/spike_main.c
 	@file $@
 
 $(BUILD_DIR)/$(APP_NAME): $(OBJ)
-	$(CC) -o $@ $^ $(LDFLAGS)
+	$(CC) -s -o $@ $^ $(LDFLAGS)
 	@echo "--- built $@ ---"
 	@file $@
 
@@ -81,15 +81,9 @@ test:
 	$(HOST_CC) -Wall -Wextra -std=gnu99 -Isrc -DABS_BUILD_ID=\"test\" \
 		tests/test_core.c $(CORE_SRC) $(VENDOR_SRC) -o $(BUILD_DIR)/test_core
 	@$(BUILD_DIR)/test_core
-
-# The stripped binary checked into release/, so the app can be installed
-# without setting up the SDK.
-release: $(BUILD_DIR)/$(APP_NAME)
-	@mkdir -p release
-	cp $(BUILD_DIR)/$(APP_NAME) release/$(APP_NAME)
-	$(SDK_PATH)/bin/arm-obreey-linux-gnueabi-strip release/$(APP_NAME)
-	@echo "--- release/$(APP_NAME) ---"
-	@file release/$(APP_NAME)
+	$(HOST_CC) -Wall -Wextra -std=gnu99 -Isrc \
+		tests/test_update.c src/core/update.c $(VENDOR_SRC) -o $(BUILD_DIR)/test_update
+	@$(BUILD_DIR)/test_update
 
 # libFuzzer over the parsers in src/core -- the app's real attack surface,
 # since every byte they see comes from the server or from removable storage.

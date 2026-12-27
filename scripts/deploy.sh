@@ -6,10 +6,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP="$REPO_ROOT/build/ABSClient.app"
+TREE="$REPO_ROOT/release/package"
 
-if [ ! -f "$APP" ]; then
-    echo "No build/ABSClient.app -- run scripts/build.sh first" >&2
+if [ ! -d "$TREE/applications" ]; then
+    echo "No release/package -- run scripts/build.sh first" >&2
     exit 1
 fi
 
@@ -30,15 +30,12 @@ if [ -z "$VOLUME" ] || [ ! -f "$VOLUME/system/.pocketbook" ]; then
 fi
 
 echo "==> Deploying to $VOLUME"
-cp "$APP" "$VOLUME/applications/ABSClient.app"
+cp -R "$TREE/applications/." "$VOLUME/applications/"
 
-# App state dir. Creating it here means a first run finds it already present.
-mkdir -p "$VOLUME/applications/ABSClient"
-
-# macOS sprinkles AppleDouble sidecars (._ABSClient.app) onto FAT32. Harmless,
-# but they clutter the device's applications folder -- drop ours and flush.
-rm -f "$VOLUME/applications/._ABSClient.app" "$VOLUME/applications/._ABSClient"
+# macOS sprinkles AppleDouble sidecars (._name) onto FAT32. Harmless, but they
+# clutter the device's applications folder -- drop ours and flush.
+rm -f "$VOLUME/applications/._AudioPocketShelf"* "$VOLUME/applications/AudioPocketShelf/._"*
 sync
 
 echo "==> Copied. Eject the device, then look under Applications."
-echo "    Verbose logging: touch '$VOLUME/applications/ABSClient/LOGTRIGGER.TXT'"
+echo "    Verbose logging: touch '$VOLUME/applications/AudioPocketShelf/LOGTRIGGER.TXT'"

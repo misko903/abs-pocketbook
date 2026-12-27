@@ -4,7 +4,9 @@
 #include <stddef.h>
 
 /* Root of our on-device state (config, manifest, cover cache). */
-#define ABS_APP_DIR    "/mnt/ext1/applications/ABSClient"
+#define ABS_APP_DIR    "/mnt/ext1/applications/AudioPocketShelf"
+/* The same up to 1.1.0, when the app was called ABS Client. */
+#define ABS_OLD_DIR    "/mnt/ext1/applications/ABSClient"
 #define ABS_CONFIG_PATH ABS_APP_DIR "/abs_client.cfg"
 #define ABS_STATE_PATH  ABS_APP_DIR "/abs_state.cfg"
 #define ABS_MANIFEST_PATH ABS_APP_DIR "/downloads.tsv"

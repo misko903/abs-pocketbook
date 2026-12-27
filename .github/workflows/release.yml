@@ -18,70 +18,28 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build and verify
+  test:
+    name: Host tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container:
-      image: ghcr.io/leelynne/pocketbook-sdk:6.8-b288
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - run: make test
+      - name: The tag must be the version of the app
+        # The app compares the tag with its own version to find updates. If
+        # they differ, it would offer the same version for ever.
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: grep -qxF "#define ABS_CLIENT_VERSION \"${TAG#v}\"" src/core/version.h
 
-      - name: Host tests
-        run: make test
-
-      - name: Build and strip
-        # BUILD_ID comes from the workflow, not from git: the container has no
-        # git, and a stamp that silently says "dev" defeats the check below.
-        run: |
-          BUILD_ID=$(echo "${{ github.sha }}" | cut -c1-7)
-          echo "BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
-          make SDK_ROOT=/SDK BUILD_ID="$BUILD_ID"
-          make release SDK_ROOT=/SDK BUILD_ID="$BUILD_ID"
-
-      - name: Verify
-        shell: bash
-        # The same gates scripts/release.sh applies locally. A release is the
-        # one artifact people install without reading the source.
-        run: |
-          set -eux
-          READELF=/SDK/usr/bin/arm-obreey-linux-gnueabi-readelf
-          OUT=release/ABSClient.app
-
-          $READELF -h "$OUT" | grep -q "Machine:.*ARM"
-          $READELF -h "$OUT" | grep -q "soft-float ABI"
-
-          NEEDED=$($READELF -d "$OUT" | grep NEEDED)
-          for lib in libinkview.so libcurl.so libfreetype.so libc.so; do
-            echo "$NEEDED" | grep -q "$lib"
-          done
-          if echo "$NEEDED" | grep -q libsqlite3; then
-            echo "sqlite must be linked statically"; exit 1
-          fi
-
-          SYMS=$(strings "$OUT")
-          if grep -qE "(cover|download)\?token=" <<<"$SYMS"; then
-            echo "token-in-URL format string present"; exit 1
-          fi
-          grep -q "REDACTED" <<<"$SYMS" || { echo "log redaction missing"; exit 1; }
-          if grep -qE "eyJ[A-Za-z0-9_-]{16,}" <<<"$SYMS"; then
-            echo "embedded JWT"; exit 1
-          fi
-
-          # The binary must carry the commit it was built from.
-          grep -qx "$BUILD_ID" <<<"$SYMS" \
-            || { echo "binary is not stamped with $BUILD_ID"; exit 1; }
-          echo "verified, stamped $BUILD_ID"
-
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-binary
-          path: release/ABSClient.app
+  build:
+    name: Package
+    needs: test
+    uses: ./.github/workflows/package.yml
+    with:
+      ref: ${{ inputs.tag || github.ref }}
 
   publish:
     name: Publish
@@ -91,52 +49,20 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: release-binary
-          path: release
+          name: package
 
-      - name: Create the release
+      - name: Publish the package
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -eu
-
-          # GitHub refuses .app as a release asset extension, so ship a zip.
-          cd release && zip -q "ABSClient-$TAG.zip" ABSClient.app && cd ..
-          sha=$(sha256sum release/ABSClient.app | cut -d' ' -f1)
-
-          cat > notes.md <<NOTES
-          Native Audiobookshelf client for PocketBook e-readers.
-
-          ## Install
-
-          1. Download the zip below and unpack it to get \`ABSClient.app\`.
-          2. Connect the reader over USB and choose the storage option on its screen.
-          3. Copy \`ABSClient.app\` into the \`applications\` folder on the device.
-          4. Eject. The app appears under **Applications**.
-
-          Then open it and sign in with your server address and an admin username
-          and password. The device mints its own API key; your password is not stored.
-
-          Tested on the PocketBook Verse Pro (PB634), firmware 6.10.
-
-          \`\`\`
-          sha256  $sha   (ABSClient.app, unzipped)
-          \`\`\`
-          NOTES
-
-          # Idempotent: re-running for an existing tag replaces the asset
-          # rather than failing.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "release/ABSClient-$TAG.zip" --clobber
-          else
-            gh release create "$TAG" \
-              --title "$TAG" \
-              --notes-file notes.md \
-              --verify-tag \
-              "release/ABSClient-$TAG.zip"
-          fi
+          # The release exists already when the tag was made with it on the
+          # GitHub page. Running again for the same tag replaces the package.
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "AudioPocketShelf ${TAG#v}" \
+              --notes "See the README for installing."
+          gh release upload "$TAG" audiopocketshelf.zip --clobber

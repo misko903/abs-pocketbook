@@ -27,6 +27,7 @@
 #include "core/version.h"
 #include "ui/covers.h"
 #include "ui/downloader.h"
+#include "core/update.h"
 #include "ui/log.h"
 #include "ui/net.h"
 #include "ui/pbdb.h"
@@ -79,7 +80,7 @@ enum { ACT_NONE = 0, ACT_EDIT_SERVER, ACT_EDIT_ADMIN_USER, ACT_EDIT_ADMIN_PASS,
        ACT_DOWNLOAD, ACT_CANCEL_DL, ACT_PLAY,
        ACT_SEARCH, ACT_CLEAR_SEARCH,
        ACT_DOWNLOADS, ACT_CONNECT, ACT_TOGGLE_SYNC,
-       ACT_PLAY_LOCAL, ACT_DELETE, ACT_DELETE_LOCAL,
+       ACT_PLAY_LOCAL, ACT_DELETE, ACT_DELETE_LOCAL, ACT_UPDATE,
        ACT_PICK_LIBRARY_BASE = 1000,     /* + index into `libraries` */
        ACT_PICK_ITEM_BASE    = 2000,     /* + index into `items` */
        ACT_PICK_LOCAL_BASE   = 3000 };   /* + index into `manifest` */
@@ -171,6 +172,16 @@ typedef struct {
     int    finished;
 } sync_conflict;
 
+/*
+ * Choosing with the page keys: a mark beside one of `rows`, moved by a short
+ * press and used by a long one. pick_row may also be one of the two below,
+ * until the screen that is about to appear knows its rows.
+ */
+enum { PICK_FIRST = -1, PICK_LAST = -2 };
+static int picking;
+static int pick_row;
+static screen_id pick_screen;       /* the one pick_row belongs to */
+
 static sync_conflict conflicts[16];
 static int conflict_count, conflict_index, conflict_push;
 
@@ -189,6 +200,45 @@ static void autofetch_cb(void);
 static void show_downloads(void);
 
 /* ---------------------------------------------------------------- config -- */
+
+static int copy_data(const char *from, const char *to)
+{
+    char buf[4096];
+    size_t n;
+    int ok = 1;
+
+    FILE *in = fopen(from, "rb");
+    if (in == NULL) return 0;
+    FILE *out = fopen(to, "wb");
+    if (out == NULL) { fclose(in); return 0; }
+
+    while (ok && (n = fread(buf, 1, sizeof buf, in)) > 0) {
+        ok = fwrite(buf, 1, n, out) == n;
+    }
+    if (ferror(in)) ok = 0;
+    if (fclose(out) != 0) ok = 0;
+    fclose(in);
+    if (!ok) unlink(to);
+    return ok;
+}
+
+/*
+ * This app used to be ABS Client. Take over its sign-in and its list of
+ * downloaded books, once. They are copied, not moved, so ABS Client keeps
+ * working if it is still there.
+ */
+static void adopt_old_data(void)
+{
+    if (access(ABS_CONFIG_PATH, F_OK) == 0 ||
+        access(ABS_OLD_DIR "/abs_client.cfg", F_OK) != 0) return;
+
+    iv_mkdir(ABS_APP_DIR, 0777);
+    copy_data(ABS_OLD_DIR "/downloads.tsv", ABS_MANIFEST_PATH);
+    copy_data(ABS_OLD_DIR "/abs_state.cfg", ABS_STATE_PATH);
+    /* Last: this is what tells the next start that it is done. */
+    int ok = copy_data(ABS_OLD_DIR "/abs_client.cfg", ABS_CONFIG_PATH);
+    abs_log("data of ABS Client: %s", ok ? "copied" : "could not be copied");
+}
 
 static void config_load(void)
 {
@@ -454,6 +504,59 @@ static void draw_header_ex(const char *title, int back)
     DrawLine(0, header_h, screen_w, header_h, DGRAY);
 }
 
+static int can_pick(int row)
+{
+    switch (rows[row].action) {
+    case ACT_GO_BACK: case ACT_PREV_PAGE: case ACT_NEXT_PAGE:
+    case ACT_SCROLL_UP: case ACT_SCROLL_DOWN:
+        return 0;                           /* the keys do these already */
+    default:
+        return 1;
+    }
+}
+
+/* The next row to choose from `row` on, or -1 if there is none that way. */
+static int next_pick(int row, int step)
+{
+    for (row += step; row >= 0 && row < row_count; row += step) {
+        if (can_pick(row)) return row;
+    }
+    return -1;
+}
+
+/*
+ * The mark is a bar in the margin, where nothing else is drawn. So it can be
+ * moved by repainting two small strips instead of the screen.
+ */
+static void draw_pick(int color, int flush)
+{
+    if (pick_row < 0 || pick_row >= row_count) return;
+
+    const hit_row *r = &rows[pick_row];
+    int x = (r->x > 0 ? r->x : margin) - margin * 2 / 5;
+    int w = margin / 4;
+    int y = r->y + r->h / 8;
+    int h = r->h * 3 / 4;
+
+    FillArea(x, y, w, h, color);
+    if (flush) PartialUpdate(x, y, w, h);
+}
+
+/* Every screen ends its painting here. */
+static void finish_screen(void)
+{
+    if (picking) {
+        if (pick_screen != current_screen) pick_row = PICK_FIRST;
+        pick_screen = current_screen;
+        if (pick_row == PICK_LAST) pick_row = next_pick(row_count, -1);
+        else if (pick_row < 0) pick_row = next_pick(-1, 1);
+        else if (pick_row >= row_count || !can_pick(pick_row))
+            pick_row = next_pick(-1, 1);
+        draw_pick(BLACK, 0);
+    }
+    FullUpdate();
+}
+
 static void draw_header(const char *title)
 {
     draw_header_ex(title, 0);
@@ -594,7 +697,7 @@ static void draw_setup_screen(void)
     ClearScreen();
     row_count = 0;
 
-    draw_header("Audiobookshelf");
+    draw_header("AudioPocketShelf");
 
     int y = header_h + row_h / 3;
 
@@ -621,6 +724,9 @@ static void draw_setup_screen(void)
                                                              : "(same as admin)"),
                    ACT_EDIT_TARGET_USER);
     y = draw_switch(y, "Send listening progress", !config.no_sync, ACT_TOGGLE_SYNC);
+    char version[32];
+    snprintf(version, sizeof version, "Version %s", ABS_CLIENT_VERSION);
+    y = draw_field(y, version, "Check for updates", ACT_UPDATE);
 
     y += row_h / 2;
     draw_button_style(margin, y, screen_w - margin * 2, "Sign in and create key",
@@ -644,12 +750,9 @@ static void draw_setup_screen(void)
         draw_button_at(x, y, half, "Downloaded books", ACT_DOWNLOADS);
     }
 
-    SetFont(font_hint, DGRAY);
-    DrawTextRect(margin, screen_h - row_h * 2, screen_w - margin * 2, row_h / 2,
-                 abs_version_string(), ALIGN_CENTER);
-    draw_footer("Back to exit");
+    draw_footer(abs_version_string());
 
-    FullUpdate();
+    finish_screen();
 }
 
 static void draw_libraries_screen(void)
@@ -716,19 +819,19 @@ static void draw_libraries_screen(void)
         draw_button(y, "Setup", ACT_OPEN_SETUP);
     }
 
-    draw_footer("Menu for setup  |  Back to exit");
-    FullUpdate();
+    draw_footer("Hold Next to select  |  Hold Previous to go back");
+    finish_screen();
 }
 
 /*
- * One row of the book list: cover on the left, title above author and length.
+ * One row of a book list. `dir` is where a downloaded book is, else NULL. Cover on the left, title above author and length.
  *
  * Split out so a cover arriving later can repaint just its own row instead of
  * forcing a full-screen refresh, which on e-ink is both slow and visibly
  * flashy.
  */
-static void draw_book_row(int y, const char *id, const char *title,
-                          const char *author, const char *meta)
+static void draw_book_row(int y, const char *id, const char *dir,
+                          const char *title, const char *author, const char *meta)
 {
     int text_x = margin;
     int author_w;
@@ -738,7 +841,9 @@ static void draw_book_row(int y, const char *id, const char *title,
 
         /* Covers are only drawn from cache here: fetching happens on a timer,
          * never during a paint. */
-        ibitmap *bmp = abs_cover_get(&config, id, cover_w, cover_h, 0);
+        ibitmap *bmp = dir != NULL
+            ? abs_cover_get_saved(&config, id, dir, cover_w, cover_h)
+            : abs_cover_get(&config, id, cover_w, cover_h, 0);
         if (bmp != NULL) {
             DrawBitmap(margin + (cover_w - bmp->width) / 2,
                        y + (row_h - bmp->height) / 2, bmp);
@@ -768,7 +873,7 @@ static void draw_item_row(int i, int y)
     char meta[64];
 
     abs_format_duration(items[i].duration, meta, sizeof meta);
-    draw_book_row(y, items[i].id, items[i].title, items[i].author, meta);
+    draw_book_row(y, items[i].id, NULL, items[i].title, items[i].author, meta);
 }
 
 static int item_pages(void)
@@ -841,7 +946,7 @@ static void draw_items_screen(void)
     }
     draw_footer(counter);
 
-    FullUpdate();
+    finish_screen();
 }
 
 /*
@@ -1011,8 +1116,8 @@ static void draw_detail_screen(void)
                           ACT_DOWNLOAD, BTN_MAIN);
     }
 
-    draw_footer("Tap lower half to scroll  |  < to go back");
-    FullUpdate();
+    draw_footer("Hold Next to select  |  Hold Previous to go back");
+    finish_screen();
 }
 
 /*
@@ -1100,7 +1205,7 @@ static void draw_download_screen(void)
 
     draw_footer("Sleep is held off while downloading");
 
-    FullUpdate();
+    finish_screen();
 }
 
 /* ------------------------------------------------------ downloaded books -- */
@@ -1188,7 +1293,7 @@ static void draw_downloads_screen(void)
         } else {
             snprintf(meta, sizeof meta, "%s", used);
         }
-        draw_book_row(y, e->item_id, e->title, e->author, meta);
+        draw_book_row(y, e->item_id, e->dir, e->title, e->author, meta);
         add_row(y, row_h, ACT_PICK_LOCAL_BASE + i);
         y += row_h;
     }
@@ -1210,7 +1315,7 @@ static void draw_downloads_screen(void)
         snprintf(line, sizeof line, "These books play without Wi-Fi");
     }
     draw_footer(line);
-    FullUpdate();
+    finish_screen();
 }
 
 static void draw_local_screen(void)
@@ -1232,7 +1337,7 @@ static void draw_local_screen(void)
     int text_x = margin;
     int big_w = screen_w / 3;
 
-    ibitmap *cover = abs_cover_get(&config, e->item_id, big_w, big_w * 3 / 2, 0);
+    ibitmap *cover = abs_cover_get_saved(&config, e->item_id, e->dir, big_w, big_w * 3 / 2);
     if (cover != NULL) {
         DrawBitmap(margin, y, cover);
         text_x = margin + cover->width + margin;
@@ -1265,8 +1370,8 @@ static void draw_local_screen(void)
 
     draw_button_pair(screen_h - row_h * 2, "Play", ACT_PLAY_LOCAL,
                      "Delete", ACT_DELETE_LOCAL);
-    draw_footer("< to go back");
-    FullUpdate();
+    draw_footer("Hold Next to select  |  Hold Previous to go back");
+    finish_screen();
 }
 
 static void draw_current_screen(void)
@@ -1298,7 +1403,7 @@ static void draw_busy(const char *msg)
      * blocked would otherwise fire whatever used to be at that spot. */
     row_count = 0;
 
-    draw_header("Audiobookshelf");
+    draw_header("AudioPocketShelf");
 
     SetFont(font_body, BLACK);
     DrawTextRect(margin, screen_h / 2 - row_h, screen_w - margin * 2, row_h * 2,
@@ -1876,6 +1981,7 @@ static void cover_tick_cb(void)
         int y = item_row_y[i];
         FillArea(0, y, screen_w, row_h, WHITE);
         draw_item_row(i, y);
+        if (picking) draw_pick(BLACK, 0);
         PartialUpdate(0, y, screen_w, row_h);
     }
 
@@ -2211,6 +2317,8 @@ static void target_user_entered(char *text)
  */
 static void go_back(void)
 {
+    picking = 0;                    /* the page keys turn pages again */
+
     switch (current_screen) {
     case SCREEN_DOWNLOAD:
         /* Leaving the screen does not stop the transfer; it keeps running on
@@ -2252,27 +2360,68 @@ static void go_back(void)
     }
 }
 
+/* The book before or after the open one, in the list it was opened from. */
+static int turn_book(int step)
+{
+    for (int i = 0; i < item_count; i++) {
+        if (strcmp(items[i].id, detail.id) != 0) continue;
+        i += step;
+        if (i < 0 || i >= item_count) return 0;
+        if (search_query[0]) item_page = i / items_per_page;
+        defer_detail(items[i].id);
+        return 1;
+    }
+    return 0;
+}
+
+static int turn_local_book(int step)
+{
+    for (int i = 0; i < manifest.count; i++) {
+        if (strcmp(manifest.items[i].item_id, local_id) != 0) continue;
+        i += step;
+        if (i < 0 || i >= manifest.count) return 0;
+        snprintf(local_id, sizeof local_id, "%s", manifest.items[i].item_id);
+        draw_current_screen();
+        return 1;
+    }
+    return 0;
+}
+
+/* Does the screen have anything for turn_page() to turn? */
+static int has_pages(void)
+{
+    switch (current_screen) {
+    case SCREEN_LIBRARIES: return library_pages > 1;
+    case SCREEN_ITEMS:     return item_pages() > 1;
+    case SCREEN_DOWNLOADS: return downloads_pages > 1;
+    case SCREEN_DETAIL:    return desc_page > 0 || desc_next > 0 || item_count > 1;
+    case SCREEN_LOCAL:     return manifest.count > 1;
+    default:               return 0;
+    }
+}
+
 /*
- * One page forward (1) or back (-1) on whatever is showing.
+ * One page forward (1) or back (-1) on whatever is showing. An open book turns
+ * its description first and then goes on to the next book.
  *
  * The page keys and the on-screen buttons both end up here, so they cannot
  * disagree about where a list ends. At either end nothing happens, not even a
- * repaint.
+ * repaint, and the result is 0.
  */
-static void turn_page(int step)
+static int turn_page(int step)
 {
     /* The busy screen has no targets; a key must not act on what it covers. */
-    if (row_count == 0) return;
+    if (row_count == 0) return 0;
 
     switch (current_screen) {
     case SCREEN_LIBRARIES:
-        if (library_page + step < 0 || library_page + step >= library_pages) return;
+        if (library_page + step < 0 || library_page + step >= library_pages) return 0;
         library_page += step;
         draw_current_screen();
-        break;
+        return 1;
 
     case SCREEN_ITEMS:
-        if (item_page + step < 0 || item_page + step >= item_pages()) return;
+        if (item_page + step < 0 || item_page + step >= item_pages()) return 0;
         item_page += step;
         if (search_query[0]) {
             draw_current_screen();
@@ -2280,28 +2429,78 @@ static void turn_page(int step)
         } else {
             defer_items("Loading...");
         }
-        break;
+        return 1;
 
     case SCREEN_DETAIL:
         if (step > 0) {
-            if (desc_next <= 0 || desc_page + 1 >= MAX_DESC_PAGES) return;
+            if (desc_next <= 0) return turn_book(step);
+            if (desc_page + 1 >= MAX_DESC_PAGES) return 0;
             desc_start[++desc_page] = desc_next;
         } else {
-            if (desc_page == 0) return;
+            if (desc_page == 0) return turn_book(step);
             desc_page--;
         }
         draw_current_screen();
-        break;
+        return 1;
 
     case SCREEN_DOWNLOADS:
-        if (downloads_page + step < 0 || downloads_page + step >= downloads_pages) return;
+        if (downloads_page + step < 0 || downloads_page + step >= downloads_pages) return 0;
         downloads_page += step;
         draw_current_screen();
-        break;
+        return 1;
+
+    case SCREEN_LOCAL:
+        return turn_local_book(step);
 
     default:
-        break;                              /* setup and download: one page */
+        return 0;                           /* setup and download: one page */
     }
+}
+
+/* ------------------------------------------------- choosing with the keys -- */
+
+static void start_picking(void)
+{
+    int first = next_pick(-1, 1);
+    if (first < 0) return;                  /* nothing to choose, or busy */
+
+    picking = 1;
+    pick_screen = current_screen;
+    pick_row = first;
+    draw_pick(BLACK, 1);
+}
+
+static void stop_picking(void)
+{
+    if (!picking) return;
+    if (pick_screen == current_screen && row_count > 0) draw_pick(WHITE, 1);
+    picking = 0;
+}
+
+/* Move the mark; past the end of a list, on to its next page. */
+static void move_pick(int step)
+{
+    if (row_count == 0) return;
+
+    int next = next_pick(pick_row, step);
+    if (next < 0) {
+        int old = pick_row;
+        int is_list = current_screen == SCREEN_LIBRARIES ||
+                      current_screen == SCREEN_ITEMS ||
+                      current_screen == SCREEN_DOWNLOADS;
+
+        /* Set before turning: the new page is painted on the way. */
+        pick_row = (step > 0) ? PICK_FIRST : PICK_LAST;
+        if (is_list && turn_page(step)) return;
+
+        pick_row = old;
+        next = (step > 0) ? next_pick(-1, 1) : next_pick(row_count, -1);
+    }
+    if (next < 0 || next == pick_row) return;
+
+    draw_pick(WHITE, 1);
+    pick_row = next;
+    draw_pick(BLACK, 1);
 }
 
 /*
@@ -2444,6 +2643,101 @@ static void ask_delete(const char *item_id)
            delete_answered);
 }
 
+/* ---------------------------------------------------------------- updates -- */
+
+#define UPDATE_ZIP ABS_APP_DIR "/update.zip"
+#define UPDATE_CA  ABS_APP_DIR "/cacert.pem"
+
+static abs_release release;
+
+static void update_failed(const char *what, const char *why)
+{
+    abs_log("update: %s: %s", what, why);
+    draw_current_screen();
+    Message(ICON_WARNING, "Update", what, 5000);
+}
+
+static void update_done(int button)
+{
+    (void)button;
+    CloseApp();
+}
+
+static void install_update_cb(void)
+{
+    char error[200] = "", sha[65] = "";
+
+    int loaded = abs_http_fetch_file(release.url, UPDATE_CA, UPDATE_ZIP,
+                                     error, sizeof error);
+    int right = loaded && abs_sha256_file(UPDATE_ZIP, sha) &&
+                strcasecmp(sha, release.sha256) == 0;
+    int installed = right && abs_update_install(UPDATE_ZIP, "/mnt/ext1", error,
+                                                sizeof error);
+    unlink(UPDATE_ZIP);
+
+    if (!loaded) {
+        update_failed("The new version could not be downloaded.", error);
+    } else if (!right) {
+        update_failed("The downloaded file is damaged. Try again later.", sha);
+    } else if (!installed) {
+        update_failed("The new version could not be installed.", error);
+    } else {
+        abs_log("update: %s installed", release.version);
+        draw_current_screen();
+        dialog_open = 1;                    /* for good: the app closes */
+        Dialog(ICON_INFORMATION, "Update",
+               "The new version is installed. The app will close now, "
+               "then open it again.", "OK", NULL, update_done);
+    }
+}
+
+static void update_answered(int button)
+{
+    dialog_open = 0;
+    if (button != 2) return;
+    draw_busy("Downloading the new version...");
+    SetWeakTimer("abs_update", install_update_cb, 200);
+}
+
+static void check_update_cb(void)
+{
+    static char text[200];
+    char error[200] = "";
+
+    if (!abs_net_connect(error, sizeof error)) {
+        update_failed("There is no connection to the internet.", error);
+        return;
+    }
+
+    char *json = abs_http_fetch_text(ABS_UPDATE_API, UPDATE_CA, error, sizeof error);
+    int found = json != NULL && abs_newest_release(json, &release);
+    free(json);
+
+    if (!found) {
+        update_failed("The list of versions could not be loaded.",
+                      error[0] ? error : "no release in the reply");
+        return;
+    }
+
+    abs_log("update: newest %s, installed %s", release.version, ABS_CLIENT_VERSION);
+    draw_current_screen();
+    if (abs_version_compare(release.version, ABS_CLIENT_VERSION) <= 0) {
+        Message(ICON_INFORMATION, "Update", "You have the newest version.", 5000);
+        return;
+    }
+
+    snprintf(text, sizeof text, "There is a new version: %s\nYou have: %s",
+             release.version, ABS_CLIENT_VERSION);
+    dialog_open = 1;
+    Dialog(ICON_QUESTION, "Update", text, "Later", "Install", update_answered);
+}
+
+/* Running this far means the version works; the previous one can go. */
+static void confirm_update_cb(void)
+{
+    abs_update_confirm(ABS_APP_DIR);
+}
+
 static void handle_action(int action)
 {
     switch (action) {
@@ -2583,6 +2877,15 @@ static void handle_action(int action)
         draw_current_screen();
         break;
 
+    case ACT_UPDATE:
+        if (abs_dl_status_get()->state == DL_RUNNING) {
+            Message(ICON_WARNING, "Not now", "A book is being downloaded.", 3000);
+            break;
+        }
+        draw_busy("Looking for a new version...");
+        SetWeakTimer("abs_update", check_update_cb, 200);
+        break;
+
     case ACT_SEARCH:
         search_input[0] = '\0';
         OpenKeyboard("Search this library", search_input,
@@ -2597,12 +2900,12 @@ static void handle_action(int action)
 
     case ACT_PREV_PAGE:
     case ACT_SCROLL_UP:
-        turn_page(-1);
+        if (current_screen != SCREEN_DETAIL || desc_page > 0) turn_page(-1);
         break;
 
     case ACT_NEXT_PAGE:
     case ACT_SCROLL_DOWN:
-        turn_page(1);
+        if (current_screen != SCREEN_DETAIL || desc_next > 0) turn_page(1);
         break;
 
     case ACT_BACK_TO_ITEMS:
@@ -2691,6 +2994,36 @@ static int is_navigation_key(int key)
            page_key_step(key) != 0;
 }
 
+/*
+ * A short press turns pages, a long one chooses: hold Next to get the mark and
+ * again to use the marked item, hold Previous to go back. Where there is
+ * nothing to turn, a short press brings the mark at once.
+ *
+ * Everything here can be tapped as well, as it must be.
+ */
+#define HOLD_MS 700
+
+static int held_key;                /* a page key that is down, 0 = none */
+
+static void short_press(int step)
+{
+    if (picking) move_pick(step);
+    else if (!turn_page(step) && !has_pages()) start_picking();
+}
+
+static void hold_cb(void)
+{
+    int step = page_key_step(held_key);
+
+    held_key = 0;                   /* its release does nothing more */
+    if (step == 0 || dialog_open) return;
+
+    abs_log("held key, step %d, on screen %d", step, current_screen);
+    if (step < 0) go_back();
+    else if (!picking) start_picking();
+    else if (pick_row >= 0 && pick_row < row_count) handle_action(rows[pick_row].action);
+}
+
 static int main_handler(int type, int par1, int par2)
 {
     /*
@@ -2732,6 +3065,7 @@ static int main_handler(int type, int par1, int par2)
 
             t = abs_now_ms();
             abs_log("start: %dx%d, %s", screen_w, screen_h, GetDeviceModel());
+            adopt_old_data();
             config_load();
             abs_covers_init();
             load_state();
@@ -2767,6 +3101,7 @@ static int main_handler(int type, int par1, int par2)
         }
         abs_log("first paint in %lums (screen %d)", abs_now_ms() - t, current_screen);
 
+        SetWeakTimer("abs_confirm", confirm_update_cb, 100);
         if (autofetch) {
             SetWeakTimer("abs_autofetch", autofetch_cb, 200);
         }
@@ -2774,6 +3109,7 @@ static int main_handler(int type, int par1, int par2)
     }
 
     case EVT_POINTERUP:
+        stop_picking();
         handle_tap(par1, par2);
         return 1;
 
@@ -2784,6 +3120,15 @@ static int main_handler(int type, int par1, int par2)
      * like our own navigation being ignored.
      */
     case EVT_KEYRELEASE:
+        if (held_key != 0 && par1 == held_key) {
+            held_key = 0;
+            ClearTimerByName("abs_hold");
+            short_press(page_key_step(par1));
+            return 1;
+        }
+        if (is_navigation_key(par1)) return 1;
+        break;
+
     case EVT_KEYREPEAT:
         if (is_navigation_key(par1)) return 1;
         break;
@@ -2801,9 +3146,12 @@ static int main_handler(int type, int par1, int par2)
             go_back();
             return 1;
         } else if (page_key_step(par1) != 0) {
-            turn_page(page_key_step(par1));
+            /* Acted on when released, or by the timer if that takes long. */
+            held_key = par1;
+            SetWeakTimer("abs_hold", hold_cb, HOLD_MS);
             return 1;
         } else if (par1 == IV_KEY_MENU) {
+            picking = 0;
             current_screen = (current_screen == SCREEN_SETUP)
                 ? SCREEN_LIBRARIES : SCREEN_SETUP;
             draw_current_screen();
@@ -2834,8 +3182,11 @@ static int main_handler(int type, int par1, int par2)
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    /* Asked by assets/choose.sh: can this reader load the program at all? */
+    if (argc > 1 && strcmp(argv[1], "--check") == 0) return 0;
+
     InkViewMain(main_handler);
     return 0;
 }

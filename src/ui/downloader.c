@@ -211,7 +211,7 @@ static int start_track(int index)
     curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 20L);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(easy, CURLOPT_USERAGENT, "ABSClient-PocketBook/0.2");
+    curl_easy_setopt(easy, CURLOPT_USERAGENT, "AudioPocketShelf");
     /* Abort a stalled transfer rather than hanging forever: under 1 KB/s for
      * 60s means the connection is gone. No overall timeout -- these are big. */
     curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);

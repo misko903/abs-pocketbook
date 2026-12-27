@@ -35,6 +35,18 @@ the commit rather than a timestamp, `scripts/release.sh` and the release workflo
 *verify* a binary carries the source it was built from, rather than merely printing an
 identifier.
 
+## Two programs, one package
+
+`applications/AudioPocketShelf.app` (`assets/launcher.sh`) starts `assets/choose.sh`, which
+picks the program for the libraries the reader has: `-allwinner` (soft-float, SDK-B288) or
+`-rk3566` (hard-float, `rk3566/Makefile`, Zig). `--check` must return before InkView starts.
+A new InkView or curl call goes into `rk3566/*.txt`; never one with a float or double by
+value. File names in the package, in `src/core/update.c` and in both scripts belong together.
+The tag of a release must equal `ABS_CLIENT_VERSION`, and the market reads the version from
+the programs as a string of its own.
+
+The page keys act on release, because holding them means something else (`hold_cb`).
+
 ## Platform rules — each of these was learned by breaking it
 
 **Never do blocking work inside an InkView event handler.** InkView finishes its own show
@@ -129,8 +141,8 @@ the server mints a key that authenticates nothing.
 
 ## Releasing
 
-`scripts/release.sh` is the only supported way to produce a distributable binary. It
-refuses a dirty tree or failing tests, then gates the output on the ARM ABI, the expected
+`scripts/release.sh` is the only supported way to produce a distributable package by hand.
+It refuses a dirty tree or failing tests, then `scripts/verify-binary.sh` gates the programs on the ARM ABI, the expected
 shared libraries, SQLite being statically linked, no `token=` in any URL format string,
 and no embedded JWT. The last two exist because a binary carrying a credential-leaking bug
 was once committed and installed after the source was already fixed.

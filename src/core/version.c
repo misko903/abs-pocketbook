@@ -9,7 +9,7 @@
 const char *abs_version_string(void)
 {
     static char buf[64];
-    snprintf(buf, sizeof buf, "ABS Client %s (build %s)",
+    snprintf(buf, sizeof buf, "AudioPocketShelf %s (build %s)",
              ABS_CLIENT_VERSION, ABS_BUILD_ID);
     return buf;
 }

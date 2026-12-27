@@ -13,9 +13,6 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  SDK_IMAGE: ghcr.io/leelynne/pocketbook-sdk:6.8-b288
-
 jobs:
   # ---------------------------------------------------------------- fast ---
   # src/core has no inkview dependency, so most of the value needs no SDK.
@@ -85,62 +82,5 @@ jobs:
 
   # ----------------------------------------------------------- needs SDK ---
   build:
-    name: Cross-compile (ARM)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container:
-      image: ghcr.io/leelynne/pocketbook-sdk:6.8-b288
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build app and spike
-        # BUILD_ID is passed in: the container has no git, so letting the
-        # Makefile work it out would stamp "dev".
-        run: |
-          BUILD_ID=$(echo "${{ github.sha }}" | cut -c1-7)
-          make SDK_ROOT=/SDK BUILD_ID="$BUILD_ID"
-          make spike SDK_ROOT=/SDK BUILD_ID="$BUILD_ID"
-
-      - name: Verify the binary
-        # These checks only fail on the device otherwise, where the symptom is
-        # "the app doesn't launch" with no diagnostics.
-        shell: bash
-        run: |
-          set -eux
-          READELF=/SDK/usr/bin/arm-obreey-linux-gnueabi-readelf
-          $READELF -h build/ABSClient.app | grep -q "Machine:.*ARM"
-          $READELF -h build/ABSClient.app | grep -q "soft-float ABI"
-          NEEDED=$($READELF -d build/ABSClient.app | grep NEEDED)
-          for lib in libinkview.so libcurl.so libfreetype.so libc.so; do
-            echo "$NEEDED" | grep -q "$lib"
-          done
-          # sqlite is linked statically on purpose.
-          if echo "$NEEDED" | grep -q libsqlite3; then
-            echo "sqlite must be static"; exit 1
-          fi
-
-      - name: No credentials in the binary
-        # Direct regression gate on the leak found in the security review: an
-        # API key must never reach a URL, and this exact bug once shipped.
-        # bash explicitly: the container's default shell is dash, which has no
-        # here-strings.
-        shell: bash
-        run: |
-          SYMS=$(strings build/ABSClient.app)
-          if grep -qE "(cover|download)\?token=" <<<"$SYMS"; then
-            echo "token-in-URL format string present"; exit 1
-          fi
-          grep -q "REDACTED" <<<"$SYMS" || { echo "log redaction missing"; exit 1; }
-          if grep -qE "eyJ[A-Za-z0-9_-]{16,}" <<<"$SYMS"; then
-            echo "embedded JWT"; exit 1
-          fi
-
-      - name: Upload binary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ABSClient-${{ github.sha }}
-          path: build/ABSClient.app
-          retention-days: 14
+    name: Package
+    uses: ./.github/workflows/package.yml

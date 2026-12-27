@@ -54,7 +54,7 @@ fi
 INSECURE=0
 case "${ABS_INSECURE:-}" in 1|true|yes) INSECURE=1 ;; esac
 
-APP_DIR="$VOLUME/applications/ABSClient"
+APP_DIR="$VOLUME/applications/AudioPocketShelf"
 mkdir -p "$APP_DIR"
 
 umask 077
@@ -75,4 +75,4 @@ echo "    server   = $SERVER"
 echo "    token    = ${#TOKEN} characters"
 echo "    insecure = $INSECURE"
 echo "    (set ABS_INSECURE=1 to allow a self-signed certificate)"
-echo "==> Eject the device and launch ABSClient."
+echo "==> Eject the device and launch AudioPocketShelf."

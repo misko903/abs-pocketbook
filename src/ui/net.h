@@ -56,6 +56,15 @@ int abs_http_patch_json(const abs_config *cfg, const char *url, const char *body
 
 void abs_http_free(abs_http_response *res);
 
+/*
+ * A public address, without the user's key; `ca` is a file of certificates.
+ * The text is to be freed, NULL on failure.
+ */
+char *abs_http_fetch_text(const char *url, const char *ca, char *error,
+                          size_t error_size);
+int abs_http_fetch_file(const char *url, const char *ca, const char *path,
+                        char *error, size_t error_size);
+
 /* Map an HTTP status to a message worth putting in front of a user. */
 const char *abs_http_status_message(long status);
 

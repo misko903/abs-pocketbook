@@ -112,7 +112,7 @@ static int http_request(const abs_config *cfg, const char *url, const char *body
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, ABS_HTTP_TIMEOUT_S);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, ABS_HTTP_CONNECT_TIME_S);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ABSClient-PocketBook/0.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "AudioPocketShelf");
 
     if (body != NULL) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -192,6 +192,78 @@ void abs_http_free(abs_http_response *res)
     free(res->data);
     res->data = NULL;
     res->len = 0;
+}
+
+/*
+ * A public file over HTTPS, for updates. Nothing of the user's goes along: not
+ * the key, and not insecure=1 either. `ca` is a list of certificates.
+ */
+static int fetch_public(const char *url, const char *ca, FILE *file,
+                        write_ctx *ctx, char *error, size_t error_size)
+{
+    long status = 0;
+    CURL *curl = curl_easy_init();
+
+    if (curl == NULL) {
+        snprintf(error, error_size, "Could not initialise HTTP client.");
+        return 0;
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "AudioPocketShelf");
+    curl_easy_setopt(curl, CURLOPT_CAINFO, ca);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, ABS_HTTP_CONNECT_TIME_S);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    if (file != NULL) {
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, ctx);
+    }
+
+    CURLcode rc = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (rc != CURLE_OK) {
+        snprintf(error, error_size, "%s (%d, HTTP %ld)", curl_easy_strerror(rc),
+                 (int)rc, status);
+    }
+    curl_easy_cleanup(curl);
+    return rc == CURLE_OK;
+}
+
+char *abs_http_fetch_text(const char *url, const char *ca, char *error,
+                          size_t error_size)
+{
+    abs_http_response res;
+    memset(&res, 0, sizeof res);
+    write_ctx ctx = { &res, 1024 * 1024, 0 };
+
+    if (!fetch_public(url, ca, NULL, &ctx, error, error_size)) abs_http_free(&res);
+    return res.data;
+}
+
+int abs_http_fetch_file(const char *url, const char *ca, const char *path,
+                        char *error, size_t error_size)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        snprintf(error, error_size, "cannot write %s", path);
+        return 0;
+    }
+
+    int ok = fetch_public(url, ca, f, NULL, error, error_size);
+    if (fclose(f) != 0 && ok) {
+        snprintf(error, error_size, "cannot write %s", path);
+        ok = 0;
+    }
+    if (!ok) remove(path);
+    return ok;
 }
 
 const char *abs_http_status_message(long status)

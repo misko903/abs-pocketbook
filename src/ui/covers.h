@@ -22,6 +22,13 @@ void abs_covers_init(void);
 ibitmap *abs_cover_get(const abs_config *cfg, const char *item_id,
                        int w, int h, int allow_fetch);
 
+/*
+ * The cover of a downloaded book. The cache forgets, but there is a copy beside
+ * the audio in `dir`, so this works without a network. Never fetches.
+ */
+ibitmap *abs_cover_get_saved(const abs_config *cfg, const char *item_id,
+                             const char *dir, int w, int h);
+
 /* Drop the in-memory thumbnails (the disk cache is untouched). */
 void abs_covers_free_memory(void);
 

@@ -1,6 +1,17 @@
-# Audiobookshelf client for PocketBook
+# AudioPocketShelf
 
-A native [Audiobookshelf](https://www.audiobookshelf.org/) client for PocketBook
+Audiobookshelf for PocketBook. This is a continuation of
+[ABS Client](https://github.com/leelynne/abs-pocketbook) by Lee, who wrote the app; it is
+not made by the Audiobookshelf project or by PocketBook. What is different here:
+
+- one package for the older readers and for those with the RK3566 (InkPad One, Verta,
+  PocketBook Q),
+- everything can be done with the page keys,
+- updates from inside the app,
+- downloaded books work without Wi-Fi and can be deleted, newer progress on the server is
+  not overwritten, and the buttons and switches look like the reader's own.
+
+It is a native [Audiobookshelf](https://www.audiobookshelf.org/) client for PocketBook
 e-readers, built with the InkView SDK.
 
 The Verse Pro already plays audiobooks perfectly well. What it can't do is talk to your
@@ -20,16 +31,17 @@ app could — so books are downloaded where the firmware indexes them, and opene
 - **Browse your library** — paged book lists with cover art, and a detail view with
   author, narrator, series, length, file count, chapter count and description.
 - **Search** any library.
-- **Page keys work everywhere there is something to page**: libraries, book lists, search
-  results and long descriptions. Back goes one step up.
+- **Works with the keys alone** — see [Keys](#keys).
+- **Updates itself**: Setup, *Check for updates*. The package is checked against its
+  SHA-256, and if the new version does not start, the previous one comes back.
 - **Download books** with a progress bar and cancel, resuming interrupted transfers rather
   than starting a 300 MB file over. Sleep is held off while transferring, free space is
   checked first, and a cover is written alongside the audio.
 - **Play in the stock audiobook app**, at the right book, with chapters.
 - **Progress syncs back to Audiobookshelf** on launch — including listening you did
   entirely outside this app, straight from the native player.
-- **Works offline.** Without Wi-Fi the app opens the list of downloaded books, and they
-  play from there.
+- **Works offline.** Without Wi-Fi the app opens the list of downloaded books, with their
+  covers, and they play from there.
 - **Does not overwrite newer progress.** If another device is further on, the app asks
   which position to keep. Sending progress can be switched off in Setup.
 - **Delete books from the reader**, with the size of each book and the free space shown.
@@ -38,24 +50,41 @@ app could — so books are downloaded where the firmware indexes them, and opene
 - **Picks up where you left off.** The firmware closes apps when you press Home; the app
   saves your place and returns to it.
 
+## Keys
+
+| Key | Short press | Hold |
+|---|---|---|
+| Next | next page, then the next book | mark an item; hold again to use it |
+| Previous | previous page or book | one step back |
+| Back | one step back | |
+| Menu | setup | |
+
+While an item is marked, short presses move the mark. Where there is nothing to page, a
+short press marks at once. Going back or touching the screen ends it. Everything works by
+touch too.
+
 ## Tested devices
 
 | Device | Model | Firmware | Notes |
 |---|---|---|---|
 | PocketBook Verse Pro | PB634 | 6.10 (`U634.6.10.3425`) | Audio over Bluetooth or USB-C; no speaker |
 
-Nothing else has been tried. The UI scales off `ScreenWidth()`/`ScreenHeight()` rather
-than assuming the Verse Pro's 1072x1448, and the binary is built against the B288 SDK, so
-other 6.x PocketBooks with audio have a fair chance of working — but that is an
+The original app was tested there; version 1.2.0 has so far only run in a simulator, and
+its RK3566 program has not been on a real reader yet. Nothing else has been tried. The UI scales off `ScreenWidth()`/`ScreenHeight()` rather
+than assuming the Verse Pro's 1072x1448, so other 6.x PocketBooks with audio have a fair chance of working — but that is an
 expectation, not a claim. Reports welcome.
 
 ## Installing
 
-1. Download the zip from the [latest release](../../releases/latest) and unpack it
-   to get **`ABSClient.app`**.
+1. Download `audiopocketshelf.zip` from the [latest release](../../releases/latest).
 2. Connect the reader over USB and choose the storage/connect option on its screen.
-3. Copy `ABSClient.app` into the `applications` folder on the device.
+3. Unpack the zip to the root of the reader, so that `applications` in it joins the
+   `applications` folder there.
 4. Eject the device. The app appears under **Applications**.
+
+Coming from ABS Client: the first start takes over its sign-in and its list of downloaded
+books. Then you can delete `applications/ABSClient.app` and the folder
+`applications/ABSClient`; the books are elsewhere and stay.
 
 Or build it yourself — see [Building](#building).
 
@@ -74,17 +103,18 @@ writes the config file directly over USB:
 ### Where things go on the device
 
 ```
-applications/ABSClient.app                    the app
-applications/ABSClient/abs_client.cfg         server address and API key
-applications/ABSClient/downloads.tsv          which books are downloaded, and where
-applications/ABSClient/covers/                cover cache (20 MB, oldest evicted)
-Audio Books/<Author> - <Title>/               downloaded audio, where the firmware finds it
+applications/AudioPocketShelf.app                  starts the app
+applications/AudioPocketShelf/audiopocketshelf*    the programs for both kinds of readers
+applications/AudioPocketShelf/abs_client.cfg       server address and API key
+applications/AudioPocketShelf/downloads.tsv        which books are downloaded, and where
+applications/AudioPocketShelf/covers/              cover cache (20 MB, oldest evicted)
+Audio Books/<Author> - <Title>/                    downloaded audio, where the firmware finds it
 ```
 
 Verbose logging is off unless a trigger file exists:
 
 ```
-applications/ABSClient/LOGTRIGGER.TXT   ->   writes abs_client.log
+applications/AudioPocketShelf/LOGTRIGGER.TXT   ->   writes abs_client.log
 ```
 
 ## Requirements
@@ -100,9 +130,10 @@ Requires Docker. The PocketBook toolchain is x86_64 Linux, so on Apple Silicon i
 under emulation inside a container — nothing is installed on the host.
 
 ```bash
-./scripts/build.sh        # cross-compile -> build/ABSClient.app
+pip install ziglang==0.15.2   # compiler for the RK3566 program
+./scripts/build.sh        # cross-compile -> release/audiopocketshelf.zip
 ./scripts/deploy.sh       # copy to a PocketBook mounted over USB
-./scripts/release.sh      # verified, stripped binary -> release/ABSClient.app
+./scripts/release.sh      # the same, verified
 ```
 
 The first build pulls the toolchain image CI uses (~1.7 GB, once). That keeps local
@@ -127,7 +158,9 @@ make test
 ```
 src/core/     pure C -- API shapes, parsing, progress math, paths. Host-testable.
 src/ui/       InkView-dependent -- event loop, screens, drawing, networking, downloads.
-src/vendor/   cJSON, stb_image
+src/vendor/   cJSON, miniz, stb_image
+assets/       launcher scripts, icon, certificates for updates
+rk3566/       build for readers with the RK3566
 release/      build output (not committed)
 spike/        throwaway hardware probes
 tests/        host-side tests for src/core
@@ -147,6 +180,8 @@ AGENTS.md     orientation for anyone (or anything) working on this next
 - **`insecure=1` disables certificate checking** for every request, including the sign-in
   that carries your password. The app shows a warning banner whenever it is set. Only use
   it for a self-signed certificate on a server you control.
+- **Updates** come from this repository's releases on GitHub, with certificates always
+  checked. Your key and server address are not sent there.
 - Everything the server sends is treated as untrusted: filenames, ids, titles and image
   data are sanitized before they reach a filesystem path or an on-disk record.
 
@@ -167,7 +202,8 @@ AGENTS.md     orientation for anyone (or anything) working on this next
 MIT — see [LICENSE](LICENSE).
 
 Vendored third-party code keeps its own terms: [cJSON](https://github.com/DaveGamble/cJSON)
-(MIT) and [stb_image](https://github.com/nothings/stb) (public domain / MIT), both under
+(MIT), [miniz](https://github.com/richgel999/miniz) (MIT) and
+[stb_image](https://github.com/nothings/stb) (public domain / MIT), all under
 `src/vendor/`.
 
 ## References
