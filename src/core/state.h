@@ -18,6 +18,9 @@ typedef struct {
     char library_name[ABS_MAX_NAME];
     int  page;
     char item_id[ABS_MAX_ID];
+    int  group;                           /* abs_group the list is narrowed to */
+    char category[ABS_MAX_NAME];          /* its value, and the name on screen */
+    char category_name[ABS_MAX_NAME];
 } abs_state;
 
 /* Same plain key=value format as the config file. */

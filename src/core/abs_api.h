@@ -97,10 +97,15 @@ typedef struct {
 /*
  * GET /api/libraries/:id/items -- one page of a library.
  *
- * Pagination is zero-based; the sort key is fixed to title.
+ * Pagination is zero-based. `filter` is what abs_build_filter() made.
  */
 size_t abs_url_library_items(const abs_config *cfg, const char *library_id,
-                             int page, int limit, char *out, size_t out_size);
+                             int page, int limit, const char *filter,
+                             char *out, size_t out_size);
+
+/* GET /api/libraries/:id/filterdata -- its categories, see categories.h. */
+size_t abs_url_categories(const abs_config *cfg, const char *library_id,
+                          char *out, size_t out_size);
 
 /* GET /api/items/:id?expanded=1 */
 size_t abs_url_item(const abs_config *cfg, const char *item_id,

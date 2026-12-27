@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "core/abs_api.h"
+#include "core/categories.h"
 #include "core/config.h"
 #include "core/i18n.h"
 #include "core/paths.h"
@@ -479,6 +480,46 @@ static void test_parse_item_detail(void)
     check_int("not json", abs_parse_item_detail("<html>", &d), 0);
 }
 
+static void test_categories(void)
+{
+    abs_categories c;
+    char buf[1024];
+
+    printf("categories:\n");
+
+    int ok = abs_parse_categories(
+        "{\"authors\":[{\"id\":\"au_1\",\"name\":\"Karel \u010capek\"},{\"name\":\"no id\"},7],"
+        "\"genres\":[\"Sci-Fi\",\"\",null,\"Fantasy\"],\"tags\":[],\"series\":\"wrong\","
+        "\"bookCount\":809}", &c);
+    check_int("parsed", ok, 1);
+    check_int("books", c.book_count == 809, 1);
+    check_int("only authors with an id", c.groups[ABS_GROUP_AUTHORS].count, 1);
+    check_str("author", c.groups[ABS_GROUP_AUTHORS].items[0].name, "Karel \u010capek");
+    check_str("author is filtered by id", c.groups[ABS_GROUP_AUTHORS].items[0].value, "au_1");
+    check_int("genres that are text", c.groups[ABS_GROUP_GENRES].count == 2, 1);
+    check_str("genre is filtered by name", c.groups[ABS_GROUP_GENRES].items[1].value, "Fantasy");
+    check_int("wrong type is empty", c.groups[ABS_GROUP_SERIES].count == 0, 1);
+    abs_categories_free(&c);
+    check_int("empty after free", c.groups[ABS_GROUP_GENRES].items == NULL, 1);
+    abs_categories_free(&c);
+
+    check_int("not json", abs_parse_categories("<html>", &c) == 0, 1);
+    check_int("no text", abs_parse_categories(NULL, &c) == 0, 1);
+    check_int("something else", abs_parse_categories("{\"libraries\":[]}", &c) == 0, 1);
+
+    abs_build_filter(ABS_GROUP_NONE, "", buf, sizeof buf);
+    check_str("all books", buf, "&sort=media.metadata.title");
+    abs_build_filter(ABS_GROUP_PROGRESS, "", buf, sizeof buf);
+    check_str("in progress, latest first", buf,
+              "&sort=progress&desc=1&filter=progress.aW4tcHJvZ3Jlc3M%3D");
+    abs_build_filter(ABS_GROUP_SERIES, "ser_1", buf, sizeof buf);
+    check_str("series in their order", buf, "&sort=sequence&filter=series.c2VyXzE%3D");
+    /* plus and slash would mean something else in a URL */
+    abs_build_filter(ABS_GROUP_GENRES, "\xc5\xbe\xc3\xa1ner>?>", buf, sizeof buf);
+    check_str("encoded", buf, "&sort=media.metadata.title&filter=genres.xb7DoW5lcj4%2FPg%3D%3D");
+    check_int("does not fit", abs_build_filter(ABS_GROUP_TAGS, "x", buf, 10) == 0, 1);
+}
+
 static void test_browse_urls(void)
 {
     abs_config cfg;
@@ -489,15 +530,15 @@ static void test_browse_urls(void)
     memset(&cfg, 0, sizeof cfg);
     snprintf(cfg.server, sizeof cfg.server, "%s", "https://abs.example.com");
 
-    abs_url_library_items(&cfg, "lib_1", 0, 25, buf, sizeof buf);
+    abs_url_library_items(&cfg, "lib_1", 0, 25, "", buf, sizeof buf);
     check_str("items page 0", buf,
               "https://abs.example.com/api/libraries/lib_1/items"
-              "?limit=25&page=0&sort=media.metadata.title");
+              "?limit=25&page=0");
 
-    abs_url_library_items(&cfg, "lib_1", 3, 25, buf, sizeof buf);
+    abs_url_library_items(&cfg, "lib_1", 3, 25, "&x=1", buf, sizeof buf);
     check_str("items page 3", buf,
               "https://abs.example.com/api/libraries/lib_1/items"
-              "?limit=25&page=3&sort=media.metadata.title");
+              "?limit=25&page=3&x=1");
 
     abs_url_item(&cfg, "li_9", buf, sizeof buf);
     check_str("expanded item", buf, "https://abs.example.com/api/items/li_9?expanded=1");
@@ -516,6 +557,9 @@ static void test_state(void)
     snprintf(in.library_id, sizeof in.library_id, "%s", "lib_1");
     snprintf(in.library_name, sizeof in.library_name, "%s", "My Books");
     snprintf(in.item_id, sizeof in.item_id, "%s", "li_42");
+    in.group = 3;
+    snprintf(in.category, sizeof in.category, "%s", "au=1");
+    snprintf(in.category_name, sizeof in.category_name, "%s", "Two\nlines");
 
     size_t n = abs_state_serialize(&in, buf, sizeof buf);
     check_int("serialized", n > 0, 1);
@@ -526,6 +570,9 @@ static void test_state(void)
     check_str("library id", out.library_id, "lib_1");
     check_str("library name (spaces kept)", out.library_name, "My Books");
     check_str("item id", out.item_id, "li_42");
+    check_int("group", out.group, 3);
+    check_str("category", out.category, "au=1");
+    check_str("category name on one line", out.category_name, "Two lines");
 
     /* Missing or damaged state must degrade to "start at the top". */
     abs_state_parse("", &out);
@@ -1067,6 +1114,7 @@ int main(void)
     test_parse_login();
     test_parse_users();
     test_parse_api_key();
+    test_categories();
     test_browse_urls();
     test_format();
     test_strip_html();

@@ -10,6 +10,7 @@ not made by the Audiobookshelf project or by PocketBook. What is different here:
 - updates from inside the app,
 - downloaded books work without Wi-Fi and can be deleted, newer progress on the server is
   not overwritten,
+- a library can be browsed by genre, author, series, narrator or tag,
 - looks like the reader's own apps and speaks its language: English, Slovak, Czech, German,
   Polish, French, Spanish and Italian.
 
@@ -32,6 +33,8 @@ app could — so books are downloaded where the firmware indexes them, and opene
   Pasting a JWT on an e-ink keyboard is not a thing anyone should have to do.
 - **Browse your library** — paged book lists with cover art, and a detail view with
   author, narrator, series, length, file count, chapter count and description.
+- **Categories**: every library opens by genre, author, series, narrator or tag, and lists
+  the books in progress, the last one listened to first.
 - **Search** any library.
 - **Works with the keys alone** — see [Keys](#keys).
 - **Updates itself**: Settings, *Check for updates*. The package is checked against its

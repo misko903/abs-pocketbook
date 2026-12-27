@@ -14,6 +14,12 @@ typedef enum {
     UI_ICON_DOWNLOAD,
     UI_ICON_CHECK,
     UI_ICON_UPDATE,
+    UI_ICON_PLAY,
+    UI_ICON_GENRES,
+    UI_ICON_AUTHOR,
+    UI_ICON_SERIES,
+    UI_ICON_NARRATOR,
+    UI_ICON_TAG,
     UI_ICON_COUNT
 } ui_icon;
 

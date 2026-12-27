@@ -207,3 +207,13 @@ T("Could not read the search results.", "Výsledky hľadania sa nepodarilo preč
 T("Could not read that book's details.", "Údaje o knihe sa nepodarilo prečítať.", "Údaje o knize se nepodařilo přečíst.", "Die Angaben zum Buch konnten nicht gelesen werden.", "Nie udało się odczytać danych książki.", "Impossible de lire la fiche du livre.", "No se pudieron leer los datos del libro.", "Impossibile leggere i dati del libro.")
 T("That search is too long.", "Hľadaný text je príliš dlhý.", "Hledaný text je příliš dlouhý.", "Der Suchtext ist zu lang.", "Szukany tekst jest za długi.", "Le texte cherché est trop long.", "El texto buscado es demasiado largo.", "Il testo cercato è troppo lungo.")
 T("Out of memory.", "Čítačke chýba pamäť.", "Čtečce chybí paměť.", "Der Speicher reicht nicht.", "Za mało pamięci.", "Mémoire insuffisante.", "Memoria insuficiente.", "Memoria insufficiente.")
+
+/* categories */
+T("Loading categories...", "Načítavam kategórie...", "Načítám kategorie...", "Kategorien werden geladen...", "Wczytywanie kategorii...", "Chargement des catégories...", "Cargando categorías...", "Caricamento delle categorie...")
+T("All books", "Všetky knihy", "Všechny knihy", "Alle Bücher", "Wszystkie książki", "Tous les livres", "Todos los libros", "Tutti i libri")
+T("In progress", "Rozpočúvané", "Rozposlouchané", "Angefangen", "W trakcie słuchania", "En cours", "En curso", "In corso")
+T("Genres", "Žánre", "Žánry", "Genres", "Gatunki", "Genres", "Géneros", "Generi")
+T("Authors", "Autori", "Autoři", "Autoren", "Autorzy", "Auteurs", "Autores", "Autori")
+T("Series", "Série", "Série", "Reihen", "Serie", "Séries", "Series", "Serie")
+T("Narrators", "Interpreti", "Interpreti", "Sprecher", "Lektorzy", "Narrateurs", "Narradores", "Narratori")
+T("Tags", "Štítky", "Štítky", "Tags", "Tagi", "Étiquettes", "Etiquetas", "Etichette")

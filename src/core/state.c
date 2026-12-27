@@ -34,6 +34,12 @@ void abs_state_parse(const char *text, abs_state *st)
                     abs_str_copy_n(st->library_name, sizeof st->library_name, val, vlen);
                 } else if (klen == 7 && memcmp(p, "item_id", 7) == 0) {
                     abs_str_copy_n(st->item_id, sizeof st->item_id, val, vlen);
+                } else if (klen == 5 && memcmp(p, "group", 5) == 0) {
+                    st->group = atoi(val);
+                } else if (klen == 8 && memcmp(p, "category", 8) == 0) {
+                    abs_str_copy_n(st->category, sizeof st->category, val, vlen);
+                } else if (klen == 13 && memcmp(p, "category_name", 13) == 0) {
+                    abs_str_copy_n(st->category_name, sizeof st->category_name, val, vlen);
                 }
             }
         }
@@ -63,10 +69,13 @@ static void flatten(char *dst, size_t dst_size, const char *src)
 size_t abs_state_serialize(const abs_state *st, char *out, size_t out_size)
 {
     char lib_id[ABS_MAX_ID], lib_name[ABS_MAX_NAME], item[ABS_MAX_ID];
+    char category[ABS_MAX_NAME], category_name[ABS_MAX_NAME];
 
     flatten(lib_id, sizeof lib_id, st->library_id);
     flatten(lib_name, sizeof lib_name, st->library_name);
     flatten(item, sizeof item, st->item_id);
+    flatten(category, sizeof category, st->category);
+    flatten(category_name, sizeof category_name, st->category_name);
 
     int n = snprintf(out, out_size,
                      "# Last position -- safe to delete\n"
@@ -74,8 +83,12 @@ size_t abs_state_serialize(const abs_state *st, char *out, size_t out_size)
                      "library_id=%s\n"
                      "library_name=%s\n"
                      "page=%d\n"
-                     "item_id=%s\n",
-                     st->screen, lib_id, lib_name, st->page, item);
+                     "item_id=%s\n"
+                     "group=%d\n"
+                     "category=%s\n"
+                     "category_name=%s\n",
+                     st->screen, lib_id, lib_name, st->page, item, st->group,
+                     category, category_name);
 
     if (n < 0 || (size_t)n >= out_size) return 0;
     return (size_t)n;

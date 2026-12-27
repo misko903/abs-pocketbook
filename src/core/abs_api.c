@@ -267,11 +267,18 @@ int abs_parse_api_key(const char *json, char *key_out, size_t key_size)
 /* -------------------------------------------------------------- browsing -- */
 
 size_t abs_url_library_items(const abs_config *cfg, const char *library_id,
-                             int page, int limit, char *out, size_t out_size)
+                             int page, int limit, const char *filter,
+                             char *out, size_t out_size)
 {
-    return write_url(out, out_size,
-                     "%s/api/libraries/%s/items?limit=%d&page=%d&sort=media.metadata.title",
-                     cfg->server, library_id, limit, page);
+    return write_url(out, out_size, "%s/api/libraries/%s/items?limit=%d&page=%d%s",
+                     cfg->server, library_id, limit, page, filter);
+}
+
+size_t abs_url_categories(const abs_config *cfg, const char *library_id,
+                          char *out, size_t out_size)
+{
+    return write_url(out, out_size, "%s/api/libraries/%s/filterdata",
+                     cfg->server, library_id);
 }
 
 size_t abs_url_item(const abs_config *cfg, const char *item_id,

@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "core/abs_api.h"
+#include "core/categories.h"
 #include "core/config.h"
 #include "core/i18n.h"
 #include "core/paths.h"
@@ -49,7 +50,9 @@ typedef enum {
     SCREEN_DOWNLOAD,
     /* Saved as numbers between runs, so new screens go at the end. */
     SCREEN_DOWNLOADS,               /* books on this device; needs no network */
-    SCREEN_LOCAL                    /* one of them */
+    SCREEN_LOCAL,                   /* one of them */
+    SCREEN_CATEGORIES,              /* the ways into one library */
+    SCREEN_CATEGORY                 /* one of them: genres, authors... */
 } screen_id;
 
 typedef struct {
@@ -88,7 +91,9 @@ enum { ACT_NONE = 0, ACT_EDIT_SERVER, ACT_EDIT_ADMIN_USER, ACT_EDIT_ADMIN_PASS,
        ACT_PLAY_LOCAL, ACT_DELETE, ACT_DELETE_LOCAL, ACT_UPDATE, ACT_EXIT,
        ACT_PICK_LIBRARY_BASE = 1000,     /* + index into `libraries` */
        ACT_PICK_ITEM_BASE    = 2000,     /* + index into `items` */
-       ACT_PICK_LOCAL_BASE   = 3000 };   /* + index into `manifest` */
+       ACT_PICK_LOCAL_BASE   = 3000,     /* + index into `manifest` */
+       ACT_PICK_GROUP_BASE   = 4000,     /* + abs_group */
+       ACT_PICK_CATEGORY_BASE = 5000 };  /* + index, up to thousands */
 
 /*
  * These double as the keyboard's edit buffers: OpenKeyboard writes into the
@@ -110,6 +115,17 @@ static int  item_page;
 static int  items_per_page;      /* derived from screen height */
 static char current_library_id[ABS_MAX_ID];
 static char current_library_name[ABS_MAX_NAME];
+
+/* What the list is narrowed to. `category` is empty for the first two groups. */
+static abs_group current_group;
+static char category[ABS_MAX_NAME];
+static char category_name[ABS_MAX_NAME];
+
+static abs_categories categories;
+static char categories_library[ABS_MAX_ID];   /* whose they are, "" = none yet */
+static abs_group open_group = ABS_GROUP_GENRES;   /* on SCREEN_CATEGORY */
+static int category_page;
+static int category_pages = 1;      /* worked out while drawing the list */
 
 static abs_item_detail detail;
 
@@ -137,6 +153,7 @@ static double server_position = -1;
 
 /* Non-empty means the item list is showing search results, not a page. */
 static char search_query[128];
+static screen_id search_from;       /* where going back from the results leads */
 
 /* The keyboard edits this; it is promoted to search_query only on success, so
  * cancelling cannot leave results on screen with the pager back. */
@@ -194,6 +211,7 @@ static void draw_current_screen(void);
 static void fetch_libraries(void);
 static void autofetch_cb(void);
 static void fetch_items(void);
+static void show_categories(void);
 static void fetch_search(void);
 static void fetch_detail(const char *item_id);
 static void cover_tick_cb(void);
@@ -297,7 +315,7 @@ static int config_save(void)
 static void save_state(void)
 {
     abs_state st;
-    char buf[1024];
+    char buf[2048];
 
     memset(&st, 0, sizeof st);
     st.screen = (int)current_screen;
@@ -307,6 +325,9 @@ static void save_state(void)
     if (current_screen == SCREEN_DETAIL) {
         snprintf(st.item_id, sizeof st.item_id, "%s", detail.id);
     }
+    st.group = current_group;
+    snprintf(st.category, sizeof st.category, "%s", category);
+    snprintf(st.category_name, sizeof st.category_name, "%s", category_name);
 
     size_t n = abs_state_serialize(&st, buf, sizeof buf);
     if (n == 0) return;
@@ -372,12 +393,13 @@ static void load_state(void)
     FILE *f = fopen(ABS_STATE_PATH, "r");
     if (f == NULL) return;
 
-    char buf[1024];
+    char buf[2048];
     size_t n = fread(buf, 1, sizeof buf - 1, f);
     buf[n] = '\0';
     fclose(f);
 
     abs_state_parse(buf, &restore);
+    if (restore.group < 0 || restore.group >= ABS_GROUP_COUNT) restore.group = 0;
     abs_log("state loaded: screen=%d lib=%s page=%d item=%s",
             restore.screen, restore.library_id, restore.page, restore.item_id);
 }
@@ -1009,6 +1031,73 @@ static void draw_item_row(int i, int y)
                   abs_manifest_find(&manifest, items[i].id) != NULL);
 }
 
+static const char *group_title(abs_group group)
+{
+    switch (group) {
+    case ABS_GROUP_PROGRESS:  return tr("In progress");
+    case ABS_GROUP_GENRES:    return tr("Genres");
+    case ABS_GROUP_AUTHORS:   return tr("Authors");
+    case ABS_GROUP_SERIES:    return tr("Series");
+    case ABS_GROUP_NARRATORS: return tr("Narrators");
+    case ABS_GROUP_TAGS:      return tr("Tags");
+    default:                  return tr("All books");
+    }
+}
+
+/* What is in a library. Groups the server has nothing in are left out. */
+static void draw_categories_screen(void)
+{
+    static const ui_icon icons[ABS_GROUP_COUNT] = {
+        UI_ICON_LIBRARY, UI_ICON_PLAY, UI_ICON_GENRES, UI_ICON_AUTHOR,
+        UI_ICON_SERIES, UI_ICON_NARRATOR, UI_ICON_TAG
+    };
+
+    ClearScreen();
+    row_count = 0;
+    draw_header(current_library_name[0] ? current_library_name : tr("Books"), 1, 1);
+
+    int y = header_h;
+    for (int g = 0; g < ABS_GROUP_COUNT; g++) {
+        char text[16] = "";
+        int count = (g == ABS_GROUP_NONE) ? categories.book_count
+                                          : categories.groups[g].count;
+
+        if (g >= ABS_GROUP_GENRES && count == 0) continue;
+        if (g != ABS_GROUP_PROGRESS && count >= 0) snprintf(text, sizeof text, "%d", count);
+        y = draw_menu_row(y, icons[g], group_title(g), text[0] ? text : NULL,
+                          ACT_PICK_GROUP_BASE + g);
+    }
+    add_search();
+    finish_screen();
+}
+
+/* All genres, all authors and so on. */
+static void draw_category_screen(void)
+{
+    const abs_category_list *list = &categories.groups[open_group];
+
+    ClearScreen();
+    row_count = 0;
+    draw_header(group_title(open_group), 1, 0);
+
+    int per_page = (screen_h - header_h - footer_h) / footer_h;
+    if (per_page < 1) per_page = 1;
+    category_pages = (list->count + per_page - 1) / per_page;
+    if (category_pages < 1) category_pages = 1;
+    if (category_page >= category_pages) category_page = category_pages - 1;
+
+    int y = header_h;
+    int first = category_page * per_page;
+    for (int i = first; i < list->count && i < first + per_page; i++) {
+        draw_row_text(margin, y, screen_w - margin * 2, footer_h, list->items[i].name, NULL);
+        add_row(y, footer_h, ACT_PICK_CATEGORY_BASE + i);
+        y += footer_h;
+    }
+
+    if (category_pages > 1) draw_pager(screen_h - footer_h, category_page, category_pages);
+    finish_screen();
+}
+
 static int item_pages(void)
 {
     int pages = (items_per_page > 0)
@@ -1043,7 +1132,10 @@ static void draw_items_screen(void)
         snprintf(title, sizeof title, tr("Search: %s"), search_query);
     } else {
         snprintf(title, sizeof title, "%s",
-                 current_library_name[0] ? current_library_name : tr("Books"));
+                 current_group == ABS_GROUP_PROGRESS ? tr("In progress")
+                 : current_group != ABS_GROUP_NONE   ? category_name
+                 : current_library_name[0]           ? current_library_name
+                                                     : tr("Books"));
     }
     draw_header(title, 1, 1);
 
@@ -1438,6 +1530,8 @@ static void draw_current_screen(void)
     case SCREEN_DOWNLOAD:  draw_download_screen();  break;
     case SCREEN_DOWNLOADS: draw_downloads_screen(); break;
     case SCREEN_LOCAL:     draw_local_screen();     break;
+    case SCREEN_CATEGORIES: draw_categories_screen(); break;
+    case SCREEN_CATEGORY:  draw_category_screen();  break;
     }
 }
 
@@ -1595,7 +1689,16 @@ static void fetch_libraries(void)
                 snprintf(current_library_name, sizeof current_library_name, "%s",
                          restore.library_name[0] ? restore.library_name
                                                  : libraries[i].name);
+                if (restore.screen == SCREEN_CATEGORIES ||
+                    restore.screen == SCREEN_CATEGORY) {
+                    restoring = 0;
+                    show_categories();
+                    return;
+                }
                 item_page = restore.page;
+                current_group = (abs_group)restore.group;
+                snprintf(category, sizeof category, "%s", restore.category);
+                snprintf(category_name, sizeof category_name, "%s", restore.category_name);
                 draw_busy(tr("Loading books..."));
                 fetch_items();
                 return;
@@ -1634,15 +1737,66 @@ static int ready_to_request(void)
     return 1;
 }
 
-static void fetch_items(void)
+static void fetch_categories(void)
 {
     char url[ABS_MAX_URL + 128];
     abs_http_response res;
 
     if (!ready_to_request()) return;
 
-    if (abs_url_library_items(&config, current_library_id, item_page,
-                              items_per_page, url, sizeof url) == 0) {
+    if (abs_url_categories(&config, current_library_id, url, sizeof url) == 0) {
+        fail(tr("Server address is too long."));
+        return;
+    }
+
+    unsigned long t0 = abs_now_ms();
+    int ok = abs_http_get(&config, url, &res, RESPONSE_CAP);
+    abs_log("categories request took %lums", abs_now_ms() - t0);
+
+    if (!ok) { fail_offline(res.error); return; }
+    if (res.status == 401 || res.status == 403) {
+        abs_http_free(&res);
+        fail(abs_http_status_message(res.status));
+        return;
+    }
+
+    /* A server that does not know this still has books: the screen then offers
+     * just those. */
+    abs_categories_free(&categories);
+    if (!abs_parse_categories(res.data, &categories)) {
+        abs_log("no categories in the reply, HTTP %ld", res.status);
+    }
+    abs_http_free(&res);
+
+    snprintf(categories_library, sizeof categories_library, "%s", current_library_id);
+    category_page = 0;
+    current_screen = SCREEN_CATEGORIES;
+    draw_current_screen();
+}
+
+/* The ways into the current library; loaded once, until it is opened again. */
+static void show_categories(void)
+{
+    if (strcmp(categories_library, current_library_id) != 0) {
+        draw_busy(tr("Loading categories..."));
+        SetWeakTimer("abs_categories", fetch_categories, 200);
+        return;
+    }
+    current_screen = SCREEN_CATEGORIES;
+    draw_current_screen();
+}
+
+static void fetch_items(void)
+{
+    char url[ABS_MAX_URL + ABS_MAX_FILTER + 128];
+    char filter[ABS_MAX_FILTER + 64];
+    abs_http_response res;
+
+    if (!ready_to_request()) return;
+
+    if (abs_build_filter(current_group, category, filter, sizeof filter) == 0 ||
+        abs_url_library_items(&config, current_library_id, item_page,
+                              items_per_page, filter, url, sizeof url) == 0) {
         fail(tr("Server address is too long."));
         return;
     }
@@ -2324,6 +2478,7 @@ static void search_entered(char *text)
 {
     if (text == NULL || text[0] == '\0') return;   /* cancelled or empty */
 
+    if (!search_query[0]) search_from = current_screen;
     snprintf(search_query, sizeof search_query, "%s", search_input);
     draw_busy(tr("Searching..."));
     SetWeakTimer("abs_search", search_cb, 200);
@@ -2376,12 +2531,26 @@ static void go_back(void)
         draw_current_screen();
         break;
     case SCREEN_ITEMS:
-        if (search_query[0]) {              /* first back to the whole list */
+        if (search_query[0]) {              /* first back to where it began */
             search_query[0] = '\0';
             item_page = 0;
+            if (search_from == SCREEN_CATEGORIES) { show_categories(); break; }
             defer_items(tr("Loading books..."));
             break;
         }
+        if (current_group >= ABS_GROUP_GENRES &&
+            strcmp(categories_library, current_library_id) == 0) {
+            open_group = current_group;
+            current_screen = SCREEN_CATEGORY;
+            draw_current_screen();
+            break;
+        }
+        show_categories();
+        break;
+    case SCREEN_CATEGORY:
+        show_categories();
+        break;
+    case SCREEN_CATEGORIES:
         current_screen = SCREEN_LIBRARIES;
         draw_current_screen();
         break;
@@ -2444,6 +2613,7 @@ static int has_pages(void)
     switch (current_screen) {
     case SCREEN_LIBRARIES: return library_pages > 1;
     case SCREEN_ITEMS:     return item_pages() > 1;
+    case SCREEN_CATEGORY:  return category_pages > 1;
     case SCREEN_DOWNLOADS: return downloads_pages > 1;
     case SCREEN_DETAIL:    return desc_page > 0 || desc_next > 0 || item_count > 1;
     case SCREEN_LOCAL:     return manifest.count > 1;
@@ -2468,6 +2638,12 @@ static int turn_page(int step)
     case SCREEN_LIBRARIES:
         if (library_page + step < 0 || library_page + step >= library_pages) return 0;
         library_page += step;
+        draw_current_screen();
+        return 1;
+
+    case SCREEN_CATEGORY:
+        if (category_page + step < 0 || category_page + step >= category_pages) return 0;
+        category_page += step;
         draw_current_screen();
         return 1;
 
@@ -2538,6 +2714,7 @@ static void move_pick(int step)
         int old = pick_row;
         int is_list = current_screen == SCREEN_LIBRARIES ||
                       current_screen == SCREEN_ITEMS ||
+                      current_screen == SCREEN_CATEGORY ||
                       current_screen == SCREEN_DOWNLOADS;
 
         /* Set before turning: the new page is painted on the way. */
@@ -2971,7 +3148,30 @@ static void handle_action(int action)
         break;
 
     default:
-        if (action >= ACT_PICK_LOCAL_BASE) {
+        if (action >= ACT_PICK_CATEGORY_BASE) {
+            const abs_category_list *list = &categories.groups[open_group];
+            int i = action - ACT_PICK_CATEGORY_BASE;
+            if (i < list->count) {
+                current_group = open_group;
+                snprintf(category, sizeof category, "%s", list->items[i].value);
+                snprintf(category_name, sizeof category_name, "%s", list->items[i].name);
+                item_page = 0;
+                defer_items(tr("Loading books..."));
+            }
+        } else if (action >= ACT_PICK_GROUP_BASE) {
+            abs_group group = (abs_group)(action - ACT_PICK_GROUP_BASE);
+            if (group >= ABS_GROUP_GENRES) {
+                if (group != open_group) category_page = 0;
+                open_group = group;
+                current_screen = SCREEN_CATEGORY;
+                draw_current_screen();
+            } else {
+                current_group = group;
+                category[0] = category_name[0] = '\0';
+                item_page = 0;
+                defer_items(tr("Loading books..."));
+            }
+        } else if (action >= ACT_PICK_LOCAL_BASE) {
             int i = action - ACT_PICK_LOCAL_BASE;
             if (i >= 0 && i < manifest.count) {
                 snprintf(local_id, sizeof local_id, "%s", manifest.items[i].item_id);
@@ -2990,7 +3190,10 @@ static void handle_action(int action)
                          libraries[i].name);
                 item_page = 0;
                 search_query[0] = '\0';
-                defer_items(tr("Loading books..."));
+                current_group = ABS_GROUP_NONE;
+                category[0] = category_name[0] = '\0';
+                categories_library[0] = '\0';      /* ask again, they change */
+                show_categories();
             }
         }
         break;

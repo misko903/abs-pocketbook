@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "core/abs_api.h"
+#include "core/categories.h"
 #include "core/config.h"
 #include "core/manifest.h"
 #include "core/paths.h"
@@ -37,7 +38,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     char *text = dup_as_string(data + 1, size - 1);
     if (text == NULL) return 0;
 
-    switch (which % 12) {
+    switch (which % 13) {
     case 0: {
         abs_item items[8];
         int total = 0;
@@ -100,6 +101,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         abs_config_parse(text, &cfg);
         char buf[4096];
         abs_config_serialize(&cfg, buf, sizeof buf);
+        break;
+    }
+    case 12: {
+        abs_categories c;
+        abs_parse_categories(text, &c);
+        abs_categories_free(&c);
         break;
     }
     case 11: {
