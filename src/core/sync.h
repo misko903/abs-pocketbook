@@ -51,4 +51,22 @@ size_t abs_build_progress_body(double current_time, double duration,
  */
 int abs_sync_should_push(double new_pos, double last_pushed);
 
+typedef enum {
+    ABS_SYNC_SAME,      /* the server already has this position */
+    ABS_SYNC_PUSH,      /* safe to send */
+    ABS_SYNC_ASK        /* the server is further on; only the user can tell */
+} abs_sync_action;
+
+/*
+ * What to do with a position that moved on this device.
+ *
+ * `last_synced` is what we sent last time. If the server still holds it, no
+ * other device has played the book and any move here, even backwards, is
+ * meant. If the server has moved too, being further on wins without a
+ * question, but going back over somebody's newer progress needs one.
+ */
+abs_sync_action abs_sync_decide(double local, double last_synced,
+                                double server, int server_finished,
+                                double duration);
+
 #endif /* ABS_SYNC_H */

@@ -144,6 +144,13 @@ static void test_config_roundtrip(void)
     check_str("server survives", out.server, in.server);
     check_str("token survives", out.token, in.token);
     check_int("insecure survives", out.insecure, 1);
+    check_int("sync is on by default", out.no_sync, 0);
+    in.no_sync = 1;
+    abs_config_serialize(&in, buf, sizeof buf);
+    abs_config_parse(buf, &out);
+    check_int("sync=0 survives", out.no_sync, 1);
+    abs_config_parse("server=https://a\ntoken=t\n", &out);
+    check_int("older file without sync", out.no_sync, 0);
 
     /* Too small a buffer must fail cleanly rather than truncate silently. */
     char tiny[8];
@@ -970,6 +977,46 @@ static void test_search(void)
               abs_parse_search_items("{\"book\":[{\"matchKey\":\"title\"}]}", items, 8), 0);
 }
 
+static void test_sync_decide(void)
+{
+    printf("sync decision:\n");
+    /*                                     local  last  server fin  duration */
+    check_int("untouched elsewhere", abs_sync_decide(500, 100, 100, 0, 1000), ABS_SYNC_PUSH);
+    check_int("rewound here on purpose", abs_sync_decide(50, 400, 402, 0, 1000), ABS_SYNC_PUSH);
+    check_int("phone is further on", abs_sync_decide(200, 100, 700, 0, 1000), ABS_SYNC_ASK);
+    check_int("reader is further on", abs_sync_decide(800, 100, 700, 0, 1000), ABS_SYNC_PUSH);
+    check_int("already there", abs_sync_decide(702, 100, 700, 0, 1000), ABS_SYNC_SAME);
+    check_int("fresh download, old progress", abs_sync_decide(30, 0, 700, 0, 1000), ABS_SYNC_ASK);
+    check_int("finished elsewhere", abs_sync_decide(200, 100, 0, 1, 1000), ABS_SYNC_ASK);
+    check_int("finished in both", abs_sync_decide(990, 100, 0, 1, 1000), ABS_SYNC_SAME);
+    check_int("finished here, started again", abs_sync_decide(60, 1000, 1000, 1, 1000), ABS_SYNC_PUSH);
+    check_int("finished, unknown length", abs_sync_decide(60, 0, 0, 1, 0), ABS_SYNC_ASK);
+}
+
+static void test_book_files(void)
+{
+    printf("book folder:\n");
+    check_int("book dir", abs_is_book_dir(ABS_AUDIO_DIR "/A - B"), 1);
+    check_int("root itself", abs_is_book_dir(ABS_AUDIO_DIR), 0);
+    check_int("root with slash", abs_is_book_dir(ABS_AUDIO_DIR "/"), 0);
+    check_int("parent", abs_is_book_dir(ABS_AUDIO_DIR "/.."), 0);
+    check_int("nested", abs_is_book_dir(ABS_AUDIO_DIR "/A/../../Books"), 0);
+    check_int("elsewhere", abs_is_book_dir("/mnt/ext1/Books"), 0);
+    check_int("sibling prefix", abs_is_book_dir(ABS_AUDIO_DIR "2/A"), 0);
+    check_int("null", abs_is_book_dir(NULL), 0);
+
+    check_int("m4b", abs_is_audio_name("Book.m4b"), 1);
+    check_int("upper case", abs_is_audio_name("01.MP3"), 1);
+    check_int("unfinished is not audio", abs_is_audio_name("Book.m4b.part"), 0);
+    check_int("text", abs_is_audio_name("notes.txt"), 0);
+    check_int("hidden", abs_is_audio_name("._Book.m4b"), 0);
+
+    check_int("unfinished is ours", abs_is_book_file("Book.m4b.part"), 1);
+    check_int("cover is ours", abs_is_book_file("cover.jpg"), 1);
+    check_int("other picture is not", abs_is_book_file("map.jpg"), 0);
+    check_int("dotdot is not", abs_is_book_file(".."), 0);
+}
+
 static void test_parse_progress(void)
 {
     double ct = -1, dur = -1;
@@ -1028,6 +1075,8 @@ int main(void)
     test_redact_token();
     test_search();
     test_parse_progress();
+    test_sync_decide();
+    test_book_files();
 
     if (failures) {
         printf("\n%d failure(s)\n", failures);

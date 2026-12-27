@@ -43,4 +43,18 @@ size_t abs_sanitize_component(const char *in, char *out, size_t out_size);
  */
 void abs_str_copy_n(char *dst, size_t dst_size, const char *src, size_t len);
 
+/*
+ * Is `dir` the folder of one book, directly below ABS_AUDIO_DIR?
+ *
+ * Asked before deleting. The path comes out of a text file on USB-writable
+ * storage, so a damaged record must not be able to point anywhere else.
+ */
+int abs_is_book_dir(const char *dir);
+
+/* Does the file name look like audio? Unfinished ".part" files do not count. */
+int abs_is_audio_name(const char *name);
+
+/* Something this app puts in a book folder: audio, a ".part", or the cover. */
+int abs_is_book_file(const char *name);
+
 #endif /* ABS_PATHS_H */

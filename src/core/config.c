@@ -46,6 +46,8 @@ void abs_config_parse(const char *text, abs_config *cfg)
                     abs_str_copy_n(cfg->token, sizeof cfg->token, val, val_len);
                 } else if (key_len == 8 && memcmp(key, "insecure", 8) == 0) {
                     cfg->insecure = (val_len > 0 && val[0] == '1') ? 1 : 0;
+                } else if (key_len == 4 && memcmp(key, "sync", 4) == 0) {
+                    cfg->no_sync = (val_len > 0 && val[0] == '0') ? 1 : 0;
                 }
                 /* Unknown keys are ignored on purpose -- forward compatibility. */
             }
@@ -66,8 +68,11 @@ size_t abs_config_serialize(const abs_config *cfg, char *out, size_t out_size)
                      "token=%s\n"
                      "# insecure=1 skips TLS certificate verification.\n"
                      "# Only for a self-signed certificate on a server you control.\n"
-                     "insecure=%d\n",
-                     cfg->server, cfg->token, cfg->insecure ? 1 : 0);
+                     "insecure=%d\n"
+                     "# sync=0 stops listening progress being sent to the server.\n"
+                     "sync=%d\n",
+                     cfg->server, cfg->token, cfg->insecure ? 1 : 0,
+                     cfg->no_sync ? 0 : 1);
 
     if (n < 0 || (size_t)n >= out_size) return 0;
     return (size_t)n;

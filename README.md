@@ -28,6 +28,11 @@ app could — so books are downloaded where the firmware indexes them, and opene
 - **Play in the stock audiobook app**, at the right book, with chapters.
 - **Progress syncs back to Audiobookshelf** on launch — including listening you did
   entirely outside this app, straight from the native player.
+- **Works offline.** Without Wi-Fi the app opens the list of downloaded books, and they
+  play from there.
+- **Does not overwrite newer progress.** If another device is further on, the app asks
+  which position to keep. Sending progress can be switched off in Setup.
+- **Delete books from the reader**, with the size of each book and the free space shown.
 - **See the server's position** for a book, so you can tell where you got to on another
   device.
 - **Picks up where you left off.** The firmware closes apps when you press Home; the app

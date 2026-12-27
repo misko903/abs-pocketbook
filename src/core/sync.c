@@ -137,3 +137,26 @@ int abs_sync_should_push(double new_pos, double last_pushed)
 
     return delta >= SYNC_MIN_DELTA;
 }
+
+static int same_place(double a, double b)
+{
+    double delta = a - b;
+    return (delta < 0 ? -delta : delta) < SYNC_MIN_DELTA;
+}
+
+abs_sync_action abs_sync_decide(double local, double last_synced,
+                                double server, int server_finished,
+                                double duration)
+{
+    if (server_finished) {
+        /* A finished book may be stored with any position, even zero. */
+        if (duration > 0) server = duration;
+        if (duration > 0 && local >= duration - FINISHED_TAIL) return ABS_SYNC_SAME;
+        if (duration > 0 && last_synced >= duration - FINISHED_TAIL) return ABS_SYNC_PUSH;
+        return ABS_SYNC_ASK;
+    }
+
+    if (same_place(server, local)) return ABS_SYNC_SAME;
+    if (same_place(server, last_synced)) return ABS_SYNC_PUSH;
+    return (local > server) ? ABS_SYNC_PUSH : ABS_SYNC_ASK;
+}

@@ -9,12 +9,14 @@
  * Screens are drawn with inkview primitives (there is no widget toolkit) and
  * scale off ScreenWidth()/ScreenHeight() rather than assuming a Verse Pro.
  */
+#define _GNU_SOURCE                 /* strverscmp */
 #include <inkview.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <dirent.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "core/abs_api.h"
 #include "core/config.h"
@@ -41,7 +43,10 @@ typedef enum {
     SCREEN_LIBRARIES,
     SCREEN_ITEMS,
     SCREEN_DETAIL,
-    SCREEN_DOWNLOAD
+    SCREEN_DOWNLOAD,
+    /* Saved as numbers between runs, so new screens go at the end. */
+    SCREEN_DOWNLOADS,               /* books on this device; needs no network */
+    SCREEN_LOCAL                    /* one of them */
 } screen_id;
 
 typedef struct {
@@ -73,8 +78,11 @@ enum { ACT_NONE = 0, ACT_EDIT_SERVER, ACT_EDIT_ADMIN_USER, ACT_EDIT_ADMIN_PASS,
        ACT_SCROLL_UP, ACT_SCROLL_DOWN,
        ACT_DOWNLOAD, ACT_CANCEL_DL, ACT_PLAY,
        ACT_SEARCH, ACT_CLEAR_SEARCH,
+       ACT_DOWNLOADS, ACT_CONNECT, ACT_TOGGLE_SYNC,
+       ACT_PLAY_LOCAL, ACT_DELETE, ACT_DELETE_LOCAL,
        ACT_PICK_LIBRARY_BASE = 1000,     /* + index into `libraries` */
-       ACT_PICK_ITEM_BASE    = 2000 };   /* + index into `items` */
+       ACT_PICK_ITEM_BASE    = 2000,     /* + index into `items` */
+       ACT_PICK_LOCAL_BASE   = 3000 };   /* + index into `manifest` */
 
 /*
  * These double as the keyboard's edit buffers: OpenKeyboard writes into the
@@ -139,6 +147,33 @@ static int restoring;
 
 static abs_manifest manifest;
 
+/* What the stock player has recorded, newest first. */
+static abs_pb_state pb_states[ABS_MAX_PB_BOOKS];
+static int pb_count;
+
+static int downloads_page;
+static int downloads_pages = 1;     /* worked out while drawing the list */
+static char local_id[ABS_MAX_ID];   /* the book on SCREEN_LOCAL */
+static char delete_id[ABS_MAX_ID];  /* waiting for the user's yes */
+static int status_y;                /* status line of the library list */
+
+/* While a dialog is up, timers must not paint: they would draw over it. */
+static int dialog_open;
+
+/*
+ * Books whose position on the server is further on than ours, waiting for the
+ * user to say which one counts.
+ */
+typedef struct {
+    char   item_id[ABS_MAX_ID];
+    char   title[ABS_MAX_NAME];
+    double local, server, duration;
+    int    finished;
+} sync_conflict;
+
+static sync_conflict conflicts[16];
+static int conflict_count, conflict_index, conflict_push;
+
 static void draw_current_screen(void);
 static void fetch_libraries(void);
 static void autofetch_cb(void);
@@ -150,6 +185,8 @@ static void start_cover_loading(void);
 static void save_state(void);
 static void dl_pump_cb(void);
 static void sync_cb(void);
+static void autofetch_cb(void);
+static void show_downloads(void);
 
 /* ---------------------------------------------------------------- config -- */
 
@@ -324,7 +361,7 @@ static void add_row(int y, int h, int action)
 }
 
 /*
- * Outline of a button, with rounded corners.
+ * A rounded box: `line` pixels of `frame`, filled with `inside`.
  *
  * Not DrawRectRound(): the SDK header leaves its arguments unnamed, and the
  * last two are colour and flags, not radius and colour. It has no radius at
@@ -335,20 +372,19 @@ static void add_row(int y, int h, int action)
  *
  * Assumes a white background; corner pixels are blended against it.
  */
-static void draw_frame(int x, int y, int w, int h, int radius)
+static void fill_round(int x, int y, int w, int h, int radius, int line,
+                       int frame, int inside)
 {
-    enum { SUB = 4 };                       /* 4x4 samples per corner pixel */
-    int line = screen_w / 300;
+    enum { SUB = 4, ALL = SUB * SUB };      /* 4x4 samples per corner pixel */
 
-    if (line < 2) line = 2;
     if (radius > w / 2) radius = w / 2;
     if (radius > h / 2) radius = h / 2;
     if (radius < line) radius = line;
 
-    FillArea(x + radius, y, w - radius * 2, line, BLACK);
-    FillArea(x + radius, y + h - line, w - radius * 2, line, BLACK);
-    FillArea(x, y + radius, line, h - radius * 2, BLACK);
-    FillArea(x + w - line, y + radius, line, h - radius * 2, BLACK);
+    FillArea(x + radius, y, w - radius * 2, h, frame);
+    FillArea(x, y + radius, w, h - radius * 2, frame);
+    FillArea(x + radius, y + line, w - radius * 2, h - line * 2, inside);
+    FillArea(x + line, y + radius, w - line * 2, h - radius * 2, inside);
 
     /* Distances are in half-samples, so sample centres stay whole numbers. */
     int outer = radius * SUB * 2;
@@ -356,17 +392,19 @@ static void draw_frame(int x, int y, int w, int h, int radius)
 
     for (int py = 0; py < radius; py++) {
         for (int px = 0; px < radius; px++) {
-            int hits = 0;
+            int in_frame = 0, in_middle = 0;
 
-            for (int s = 0; s < SUB * SUB; s++) {
-                int dx = outer - ((px * SUB + s % SUB) * 2 + 1);
-                int dy = outer - ((py * SUB + s / SUB) * 2 + 1);
+            for (int i = 0; i < ALL; i++) {
+                int dx = outer - ((px * SUB + i % SUB) * 2 + 1);
+                int dy = outer - ((py * SUB + i / SUB) * 2 + 1);
                 int d2 = dx * dx + dy * dy;
-                if (d2 <= outer * outer && d2 >= inner * inner) hits++;
+                if (d2 < inner * inner) in_middle++;
+                else if (d2 <= outer * outer) in_frame++;
             }
-            if (hits == 0) continue;
 
-            int color = (255 - 255 * hits / (SUB * SUB)) * 0x010101;
+            int gray = ((frame & 0xff) * in_frame + (inside & 0xff) * in_middle +
+                        255 * (ALL - in_frame - in_middle)) / ALL;
+            int color = gray * 0x010101;
             int right = x + w - 1 - px;
             int bottom = y + h - 1 - py;
             DrawPixel(x + px, y + py, color);
@@ -375,6 +413,13 @@ static void draw_frame(int x, int y, int w, int h, int radius)
             DrawPixel(right, bottom, color);
         }
     }
+}
+
+/* Width of the outlines: 3 px on a 1072 px screen, as the firmware has. */
+static int line_width(void)
+{
+    int line = (screen_w * 3 + 536) / 1072;
+    return (line < 2) ? 2 : line;
 }
 
 /*
@@ -389,15 +434,18 @@ static void draw_header_ex(const char *title, int back)
     int text_x = margin;
 
     if (back) {
-        int chip = header_h * 2 / 3;
-        int cy = (header_h - chip) / 2;
+        int size = header_h * 3 / 8;
+        int cy = header_h / 2;
 
-        draw_frame(margin / 2, cy, chip, chip, chip / 4);
-        SetFont(font_body, BLACK);
-        DrawTextRect(margin / 2, cy, chip, chip, "<", ALIGN_CENTER | VALIGN_MIDDLE);
-        add_row(cy, chip, ACT_GO_BACK);
+        /* A plain chevron, stacked from short bars so it stays solid. */
+        for (int i = 0; i <= size / 2; i++) {
+            int thick = line_width() + 2;
+            FillArea(margin + i, cy - i - 1, thick, 2, BLACK);
+            FillArea(margin + i, cy + i - 1, thick, 2, BLACK);
+        }
+        add_row(0, header_h, ACT_GO_BACK);
 
-        text_x = margin / 2 + chip + margin / 2;
+        text_x = margin * 2 + size / 2;
     }
 
     SetFont(font_title, BLACK);
@@ -451,18 +499,79 @@ static int draw_field(int y, const char *label, const char *value, int action)
     return y + row_h;
 }
 
-static void draw_button_at(int x, int y, int w, const char *text, int action)
+/*
+ * The button styles of the PocketBook firmware: nearly square corners, black
+ * with white text for the main action on a screen, a black outline for the
+ * others, gray for what is not available right now.
+ */
+typedef enum { BTN_NORMAL, BTN_MAIN, BTN_OFF } btn_style;
+
+static void draw_button_style(int x, int y, int w, const char *text, int action,
+                              btn_style style)
 {
-    draw_frame(x, y, w, row_h, row_h / 4);
-    SetFont(font_body, BLACK);
+    int frame = (style == BTN_OFF) ? LGRAY : BLACK;
+
+    fill_round(x, y, w, row_h, screen_w / 100, line_width(), frame,
+               (style == BTN_MAIN) ? BLACK : WHITE);
+    SetFont(font_body, (style == BTN_MAIN) ? WHITE : frame);
     DrawTextRect(x, y, w, row_h, text, ALIGN_CENTER | VALIGN_MIDDLE);
 
-    add_row_at(x, y, w, row_h, action);
+    if (style != BTN_OFF) add_row_at(x, y, w, row_h, action);
+}
+
+static void draw_button_at(int x, int y, int w, const char *text, int action)
+{
+    draw_button_style(x, y, w, text, action, BTN_NORMAL);
 }
 
 static int draw_button(int y, const char *text, int action)
 {
     draw_button_at(margin, y, screen_w - margin * 2, text, action);
+    return y + row_h;
+}
+
+/* Two buttons side by side, the first one being the main action. */
+static void draw_button_pair(int y, const char *main_text, int main_action,
+                             const char *text, int action)
+{
+    int w = (screen_w - margin * 2 - margin / 2) / 2;
+
+    draw_button_style(margin, y, w, main_text, main_action, BTN_MAIN);
+    draw_button_at(margin + w + margin / 2, y, w, text, action);
+}
+
+/*
+ * A settings row with a switch, drawn as the firmware draws its own: an oval
+ * with a pill over 65 % of it, black on the right for on, gray on the left for
+ * off. The firmware does not translate the words, so they are not text to
+ * localize.
+ */
+static int draw_switch(int y, const char *label, int on, int action)
+{
+    int w = screen_w * 126 / 1072;
+    int h = screen_w * 55 / 1072;
+    int x = screen_w - margin - w;
+    int sy = y + (row_h - h) / 2;
+    int pill = w * 65 / 100;
+    int color = on ? BLACK : 0x777777;
+    int px = on ? x + w - pill : x;
+
+    SetFont(font_body, BLACK);
+    DrawTextRect(margin, y, x - margin * 2, row_h, label,
+                 ALIGN_LEFT | VALIGN_MIDDLE | DOTS);
+
+    fill_round(x, sy, w, h, h / 2, line_width(), color, WHITE);
+    fill_round(px, sy, pill, h, h / 2, line_width(), color, color);
+    /* The pill's inner end sits inside the oval: its corners were blended with
+     * white, which is what is there, so only the outline needs restoring. */
+    FillArea(x + h / 2, sy, w - h, line_width(), color);
+    FillArea(x + h / 2, sy + h - line_width(), w - h, line_width(), color);
+
+    SetFont(font_hint, WHITE);
+    DrawTextRect(px, sy, pill, h, on ? "on" : "off", ALIGN_CENTER | VALIGN_MIDDLE);
+    DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
+
+    add_row(y, row_h, action);
     return y + row_h;
 }
 
@@ -472,14 +581,12 @@ static void draw_pager(int page, int pages, const char *text, int action)
     int py = screen_h - row_h * 2;
     int third = (screen_w - margin * 2 - margin) / 3;
 
-    if (page > 0) {
-        draw_button_at(margin, py, third, "< Prev", ACT_PREV_PAGE);
-    }
+    draw_button_style(margin, py, third, "< Prev", ACT_PREV_PAGE,
+                      page > 0 ? BTN_NORMAL : BTN_OFF);
     draw_button_at(margin + third + margin / 2, py, third, text, action);
-    if (page + 1 < pages) {
-        draw_button_at(margin + (third + margin / 2) * 2, py, third,
-                       "Next >", ACT_NEXT_PAGE);
-    }
+    draw_button_style(margin + (third + margin / 2) * 2, py, third,
+                      "Next >", ACT_NEXT_PAGE,
+                      page + 1 < pages ? BTN_NORMAL : BTN_OFF);
 }
 
 static void draw_setup_screen(void)
@@ -513,20 +620,28 @@ static void draw_setup_screen(void)
                                        : (form_admin_user[0] ? form_admin_user
                                                              : "(same as admin)"),
                    ACT_EDIT_TARGET_USER);
+    y = draw_switch(y, "Send listening progress", !config.no_sync, ACT_TOGGLE_SYNC);
 
     y += row_h / 2;
-    y = draw_button(y, "Sign in and create key", ACT_SIGN_IN);
-    y += row_h / 3;
+    draw_button_style(margin, y, screen_w - margin * 2, "Sign in and create key",
+                      ACT_SIGN_IN, BTN_MAIN);
+    y += row_h + row_h / 3;
 
     if (status_message[0]) {
         SetFont(font_hint, BLACK);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h * 3,
+        DrawTextRect(margin, y, screen_w - margin * 2, row_h * 3 / 2,
                      status_message, ALIGN_LEFT);
-        y += row_h * 3;
+        y += row_h * 3 / 2;
     }
 
+    int half = (screen_w - margin * 2 - margin / 2) / 2;
+    int x = margin;
     if (config.token[0] && library_count >= 0) {
-        y = draw_button(y, "Show libraries", ACT_SHOW_LIBRARIES);
+        draw_button_at(x, y, half, "Show libraries", ACT_SHOW_LIBRARIES);
+        x += half + margin / 2;
+    }
+    if (manifest.count > 0) {
+        draw_button_at(x, y, half, "Downloaded books", ACT_DOWNLOADS);
     }
 
     SetFont(font_hint, DGRAY);
@@ -552,13 +667,21 @@ static void draw_libraries_screen(void)
      * on launch, and the result was previously written to status_message and
      * never drawn.
      */
-    if (status_message[0]) {
+    status_y = y;
+    if (status_message[0] || manifest.count > 0) {
+        /* With downloads a sync may still report, so keep its place free. */
         SetFont(font_hint, DGRAY);
         DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2,
                      status_message, ALIGN_LEFT | DOTS);
         y += row_h / 2 + row_h / 6;
         DrawLine(margin, y, screen_w - margin, y, LGRAY);
         y += row_h / 6;
+    }
+
+    if (manifest.count > 0) {
+        char count[16];
+        snprintf(count, sizeof count, "%d", manifest.count);
+        y = draw_field(y, "Downloaded books", count, ACT_DOWNLOADS);
     }
 
     library_pages = 1;
@@ -604,17 +727,18 @@ static void draw_libraries_screen(void)
  * forcing a full-screen refresh, which on e-ink is both slow and visibly
  * flashy.
  */
-static void draw_item_row(int i, int y)
+static void draw_book_row(int y, const char *id, const char *title,
+                          const char *author, const char *meta)
 {
-    char meta[64];
     int text_x = margin;
+    int author_w;
 
     if (cover_w > 0) {
         int cy = y + (row_h - cover_h) / 2;
 
         /* Covers are only drawn from cache here: fetching happens on a timer,
          * never during a paint. */
-        ibitmap *bmp = abs_cover_get(&config, items[i].id, cover_w, cover_h, 0);
+        ibitmap *bmp = abs_cover_get(&config, id, cover_w, cover_h, 0);
         if (bmp != NULL) {
             DrawBitmap(margin + (cover_w - bmp->width) / 2,
                        y + (row_h - bmp->height) / 2, bmp);
@@ -627,16 +751,24 @@ static void draw_item_row(int i, int y)
 
     SetFont(font_body, BLACK);
     DrawTextRect(text_x, y + row_h / 8, screen_w - text_x - margin, row_h / 2,
-                 items[i].title, ALIGN_LEFT | DOTS);
+                 title, ALIGN_LEFT | DOTS);
 
-    abs_format_duration(items[i].duration, meta, sizeof meta);
     SetFont(font_hint, DGRAY);
-    DrawTextRect(text_x, y + row_h / 2, screen_w - text_x - margin * 3,
-                 row_h / 3, items[i].author, ALIGN_LEFT | DOTS);
+    author_w = screen_w - text_x - margin * 3 / 2 - StringWidth(meta);
+    DrawTextRect(text_x, y + row_h / 2, author_w, row_h / 3, author,
+                 ALIGN_LEFT | DOTS);
     DrawTextRect(text_x, y + row_h / 2, screen_w - text_x - margin, row_h / 3,
                  meta, ALIGN_RIGHT | DOTS);
 
     DrawLine(margin, y + row_h, screen_w - margin, y + row_h, LGRAY);
+}
+
+static void draw_item_row(int i, int y)
+{
+    char meta[64];
+
+    abs_format_duration(items[i].duration, meta, sizeof meta);
+    draw_book_row(y, items[i].id, items[i].title, items[i].author, meta);
 }
 
 static int item_pages(void)
@@ -870,12 +1002,13 @@ static void draw_detail_screen(void)
     const abs_download *have = abs_manifest_find(&manifest, detail.id);
 
     if (have != NULL) {
-        draw_button_at(margin, act_y, screen_w - margin * 2, "Play", ACT_PLAY);
+        draw_button_pair(act_y, "Play", ACT_PLAY, "Delete", ACT_DELETE);
     } else if (detail.track_count > 0) {
         char label[64], sz[32];
         abs_format_size(detail.tracks_total_size, sz, sizeof sz);
         snprintf(label, sizeof label, "Download  (%s)", sz);
-        draw_button_at(margin, act_y, screen_w - margin * 2, label, ACT_DOWNLOAD);
+        draw_button_style(margin, act_y, screen_w - margin * 2, label,
+                          ACT_DOWNLOAD, BTN_MAIN);
     }
 
     draw_footer("Tap lower half to scroll  |  < to go back");
@@ -970,6 +1103,172 @@ static void draw_download_screen(void)
     FullUpdate();
 }
 
+/* ------------------------------------------------------ downloaded books -- */
+
+/* Where the stock player is in this book, in seconds; 0 if never opened. */
+static double local_position(const abs_download *entry)
+{
+    for (int i = 0; i < pb_count; i++) {
+        size_t len = strlen(entry->dir);
+        if (strncmp(pb_states[i].path, entry->dir, len) != 0 ||
+            pb_states[i].path[len] != '/') continue;
+
+        double duration = (entry->duration > 0) ? entry->duration
+                                                : pb_states[i].duration;
+        return abs_sync_position_seconds(pb_states[i].raw_loc, duration);
+    }
+    return 0;
+}
+
+static void read_positions(void)
+{
+    pb_count = abs_pbdb_read_states(pb_states, ABS_MAX_PB_BOOKS);
+    if (pb_count < 0) pb_count = 0;
+}
+
+static void draw_downloads_screen(void)
+{
+    char line[160], used[32], room[32];
+    long long total = 0;
+
+    ClearScreen();
+    row_count = 0;
+
+    draw_header_ex("Downloaded books", library_count >= 0);
+
+    int y = header_h + row_h / 4;
+
+    for (int i = 0; i < manifest.count; i++) total += manifest.items[i].size;
+    abs_format_size(total, used, sizeof used);
+    abs_format_size(abs_dl_free_space(), room, sizeof room);
+    snprintf(line, sizeof line, "%d book%s, %s  -  %s free", manifest.count,
+             manifest.count == 1 ? "" : "s", used, room);
+
+    SetFont(font_hint, DGRAY);
+    DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2, line, ALIGN_LEFT | DOTS);
+    y += row_h / 2;
+
+    /* Usually the reason for being here instead of in the library. */
+    if (status_message[0]) {
+        SetFont(font_hint, BLACK);
+        DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2,
+                     status_message, ALIGN_LEFT | DOTS);
+        y += row_h / 2;
+    }
+    DrawLine(margin, y, screen_w - margin, y, LGRAY);
+
+    /* One row of buttons, two when there is something to page. */
+    int bottom = screen_h - row_h * 9 / 4;
+    int per_page = (bottom - y) / row_h;
+    if (per_page < 1) per_page = 1;
+    if (manifest.count > per_page) {
+        per_page = (bottom - row_h * 5 / 4 - y) / row_h;
+        if (per_page < 1) per_page = 1;
+    }
+    downloads_pages = (manifest.count + per_page - 1) / per_page;
+    if (downloads_pages < 1) downloads_pages = 1;
+    if (downloads_page >= downloads_pages) downloads_page = downloads_pages - 1;
+
+    if (manifest.count == 0) {
+        SetFont(font_body, DGRAY);
+        DrawTextRect(margin, y + row_h / 2, screen_w - margin * 2, row_h * 2,
+                     "No downloaded books.", ALIGN_LEFT);
+    }
+
+    int first = downloads_page * per_page;
+    for (int i = first; i < manifest.count && i < first + per_page; i++) {
+        const abs_download *e = &manifest.items[i];
+        double pos = local_position(e);
+        char meta[64];
+
+        abs_format_size(e->size, used, sizeof used);
+        if (pos > 0 && e->duration > 0) {
+            snprintf(meta, sizeof meta, "%d%%  -  %s",
+                     (int)(pos * 100 / e->duration), used);
+        } else {
+            snprintf(meta, sizeof meta, "%s", used);
+        }
+        draw_book_row(y, e->item_id, e->title, e->author, meta);
+        add_row(y, row_h, ACT_PICK_LOCAL_BASE + i);
+        y += row_h;
+    }
+
+    int by = screen_h - row_h * 2;
+    const char *go = (library_count >= 0) ? "Libraries" : "Connect";
+    int go_action = (library_count >= 0) ? ACT_SHOW_LIBRARIES : ACT_CONNECT;
+
+    if (downloads_pages > 1) {
+        int w = (screen_w - margin * 2 - margin / 2) / 2;
+        draw_button_pair(by - row_h * 5 / 4, go, go_action, "Setup", ACT_OPEN_SETUP);
+        draw_button_style(margin, by, w, "< Prev", ACT_PREV_PAGE,
+                          downloads_page > 0 ? BTN_NORMAL : BTN_OFF);
+        draw_button_style(margin + w + margin / 2, by, w, "Next >", ACT_NEXT_PAGE,
+                          downloads_page + 1 < downloads_pages ? BTN_NORMAL : BTN_OFF);
+        snprintf(line, sizeof line, "Page %d of %d", downloads_page + 1, downloads_pages);
+    } else {
+        draw_button_pair(by, go, go_action, "Setup", ACT_OPEN_SETUP);
+        snprintf(line, sizeof line, "These books play without Wi-Fi");
+    }
+    draw_footer(line);
+    FullUpdate();
+}
+
+static void draw_local_screen(void)
+{
+    const abs_download *e = abs_manifest_find(&manifest, local_id);
+    char line[160], a[32], b[32];
+
+    if (e == NULL) {                        /* deleted meanwhile */
+        current_screen = SCREEN_DOWNLOADS;
+        draw_downloads_screen();
+        return;
+    }
+
+    ClearScreen();
+    row_count = 0;
+    draw_header_ex("Downloaded books", 1);
+
+    int y = header_h + row_h / 3;
+    int text_x = margin;
+    int big_w = screen_w / 3;
+
+    ibitmap *cover = abs_cover_get(&config, e->item_id, big_w, big_w * 3 / 2, 0);
+    if (cover != NULL) {
+        DrawBitmap(margin, y, cover);
+        text_x = margin + cover->width + margin;
+    }
+    int text_w = screen_w - text_x - margin;
+
+    SetFont(font_title, BLACK);
+    DrawTextRect(text_x, y, text_w, row_h * 2, e->title, ALIGN_LEFT);
+    y += row_h * 2;
+    SetFont(font_body, BLACK);
+    DrawTextRect(text_x, y, text_w, row_h / 2, e->author, ALIGN_LEFT | DOTS);
+    y += row_h * 3 / 4;
+
+    SetFont(font_hint, DGRAY);
+    abs_format_duration(e->duration, a, sizeof a);
+    abs_format_size(e->size, b, sizeof b);
+    snprintf(line, sizeof line, "%s  -  %s", a, b);
+    DrawTextRect(text_x, y, text_w, row_h / 3, line, ALIGN_LEFT | DOTS);
+    y += row_h / 2;
+
+    double pos = local_position(e);
+    if (pos > 0) {
+        abs_format_duration(pos, b, sizeof b);
+        snprintf(line, sizeof line, "Listened on this reader: %s of %s", b, a);
+    } else {
+        snprintf(line, sizeof line, "Not started on this reader");
+    }
+    SetFont(font_hint, BLACK);
+    DrawTextRect(text_x, y, text_w, row_h, line, ALIGN_LEFT);
+
+    draw_button_pair(screen_h - row_h * 2, "Play", ACT_PLAY_LOCAL,
+                     "Delete", ACT_DELETE_LOCAL);
+    draw_footer("< to go back");
+    FullUpdate();
+}
+
 static void draw_current_screen(void)
 {
     switch (current_screen) {
@@ -978,6 +1277,8 @@ static void draw_current_screen(void)
     case SCREEN_ITEMS:     draw_items_screen();     break;
     case SCREEN_DETAIL:    draw_detail_screen();    break;
     case SCREEN_DOWNLOAD:  draw_download_screen();  break;
+    case SCREEN_DOWNLOADS: draw_downloads_screen(); break;
+    case SCREEN_LOCAL:     draw_local_screen();     break;
     }
 }
 
@@ -1019,6 +1320,54 @@ static void fail(const char *msg)
     draw_current_screen();
 }
 
+/*
+ * Open the list of downloaded books.
+ *
+ * The stock player can delete books too, so entries whose files are gone are
+ * dropped here -- but only if the audiobook folder itself can be read, or a
+ * storage hiccup would wipe the whole list.
+ */
+static void show_downloads(void)
+{
+    DIR *d = opendir(ABS_AUDIO_DIR);
+    if (d != NULL) {
+        int dropped = 0;
+        closedir(d);
+        for (int i = manifest.count - 1; i >= 0; i--) {
+            if (download_present(manifest.items[i].dir)) continue;
+            abs_log("download vanished, forgetting %s", manifest.items[i].item_id);
+            abs_manifest_remove(&manifest, manifest.items[i].item_id);
+            dropped = 1;
+        }
+        if (dropped) manifest_save();
+    }
+
+    read_positions();
+    current_screen = SCREEN_DOWNLOADS;
+    draw_current_screen();
+}
+
+/*
+ * The server cannot be reached. What is on the device still plays, so that is
+ * where to go; the setup screen is only useful when nothing is.
+ */
+static void fail_offline(const char *msg)
+{
+    if (manifest.count == 0) { fail(msg); return; }
+
+    wipe_password();
+    snprintf(status_message, sizeof status_message, "%s", msg);
+    downloads_page = 0;
+    show_downloads();
+}
+
+/* A bad key can only be fixed in setup; anything else is the server's trouble. */
+static void fail_http(long status, const char *msg)
+{
+    if (status == 401 || status == 403) fail(msg);
+    else fail_offline(msg);
+}
+
 /* ------------------------------------------------------------- libraries -- */
 
 static void fetch_libraries(void)
@@ -1036,7 +1385,7 @@ static void fetch_libraries(void)
     unsigned long t0 = abs_now_ms();
     if (!abs_net_connect(neterr, sizeof neterr)) {
         abs_log("net connect FAILED after %lums", abs_now_ms() - t0);
-        fail(neterr);
+        fail_offline(neterr);
         return;
     }
     abs_log("net connect took %lums", abs_now_ms() - t0);
@@ -1052,12 +1401,12 @@ static void fetch_libraries(void)
     int ok = abs_http_get(&config, url, &res, RESPONSE_CAP);
     abs_log("libraries request took %lums", abs_now_ms() - t0);
 
-    if (!ok) { fail(res.error); return; }
+    if (!ok) { fail_offline(res.error); return; }
 
     const char *status_msg = abs_http_status_message(res.status);
     if (status_msg != NULL) {
         abs_http_free(&res);
-        fail(status_msg);
+        fail_http(res.status, status_msg);
         return;
     }
 
@@ -1075,7 +1424,7 @@ static void fetch_libraries(void)
 
     /* Report anything the stock player recorded while we were not running.
      * Deferred so the list paints first. */
-    if (manifest.count > 0) {
+    if (manifest.count > 0 && !config.no_sync) {
         SetWeakTimer("abs_sync", sync_cb, 400);
     }
 
@@ -1121,7 +1470,7 @@ static int ready_to_request(void)
     unsigned long t0 = abs_now_ms();
     if (!abs_net_connect(neterr, sizeof neterr)) {
         abs_log("net connect FAILED after %lums", abs_now_ms() - t0);
-        fail(neterr);
+        fail_offline(neterr);
         return 0;
     }
     return 1;
@@ -1144,12 +1493,12 @@ static void fetch_items(void)
     int ok = abs_http_get(&config, url, &res, RESPONSE_CAP);
     abs_log("items request took %lums", abs_now_ms() - t0);
 
-    if (!ok) { fail(res.error); return; }
+    if (!ok) { fail_offline(res.error); return; }
 
     const char *status_msg = abs_http_status_message(res.status);
     if (status_msg != NULL) {
         abs_http_free(&res);
-        fail(status_msg);
+        fail_http(res.status, status_msg);
         return;
     }
 
@@ -1196,12 +1545,12 @@ static void fetch_search(void)
     int ok = abs_http_get(&config, url, &res, RESPONSE_CAP);
     abs_log("search request took %lums", abs_now_ms() - t0);
 
-    if (!ok) { fail(res.error); return; }
+    if (!ok) { fail_offline(res.error); return; }
 
     const char *status_msg = abs_http_status_message(res.status);
     if (status_msg != NULL) {
         abs_http_free(&res);
-        fail(status_msg);
+        fail_http(res.status, status_msg);
         return;
     }
 
@@ -1220,6 +1569,31 @@ static void fetch_search(void)
     start_cover_loading();
 }
 
+/*
+ * Ask the server how far a book has been played.
+ * 1 = known, 0 = nothing recorded yet, -1 = could not find out.
+ */
+static int fetch_server_progress(const char *item_id, double *position,
+                                 int *finished)
+{
+    char url[ABS_MAX_URL + 96];
+    abs_http_response res;
+    double duration = 0;
+
+    if (abs_url_progress(&config, item_id, url, sizeof url) == 0) return -1;
+    if (!abs_http_get(&config, url, &res, 64 * 1024)) return -1;
+
+    int known = -1;
+    if (res.status == 404) {
+        known = 0;
+    } else if (res.status == 200 &&
+               abs_parse_progress(res.data, position, &duration, finished)) {
+        known = 1;
+    }
+    abs_http_free(&res);
+    return known;
+}
+
 static void fetch_detail(const char *item_id)
 {
     char url[ABS_MAX_URL + 128];
@@ -1236,12 +1610,12 @@ static void fetch_detail(const char *item_id)
     int ok = abs_http_get(&config, url, &res, RESPONSE_CAP);
     abs_log("detail request took %lums", abs_now_ms() - t0);
 
-    if (!ok) { fail(res.error); return; }
+    if (!ok) { fail_offline(res.error); return; }
 
     const char *status_msg = abs_http_status_message(res.status);
     if (status_msg != NULL) {
         abs_http_free(&res);
-        fail(status_msg);
+        fail_http(res.status, status_msg);
         return;
     }
 
@@ -1272,19 +1646,10 @@ static void fetch_detail(const char *item_id)
      * made on another device -- we deliberately do not write position back to
      * the firmware, so showing it is the honest half of that.
      */
-    char purl[ABS_MAX_URL + 96];
-    if (abs_url_progress(&config, detail.id, purl, sizeof purl) > 0) {
-        abs_http_response pres;
-        if (abs_http_get(&config, purl, &pres, 64 * 1024)) {
-            double ct = 0, dur = 0;
-            int finished = 0;
-            /* 404 simply means no progress recorded yet. */
-            if (pres.status == 200 &&
-                abs_parse_progress(pres.data, &ct, &dur, &finished)) {
-                server_position = finished ? -2 : ct;
-            }
-            abs_http_free(&pres);
-        }
+    double ct = 0;
+    int finished = 0;
+    if (fetch_server_progress(detail.id, &ct, &finished) > 0) {
+        server_position = finished ? -2 : ct;
     }
 
     /*
@@ -1498,6 +1863,10 @@ static void do_sign_in(void)
 static void cover_tick_cb(void)
 {
     if (current_screen != SCREEN_ITEMS) return;      /* user moved on */
+    if (dialog_open) {
+        SetWeakTimer("abs_covers", cover_tick_cb, 500);
+        return;
+    }
     if (cover_load_index >= end_visible_item()) return;
 
     int i = cover_load_index++;
@@ -1541,7 +1910,7 @@ static void dl_pump_cb(void)
          * refresh every 100ms would make the device unusable. */
         if (++repaint_counter >= 10) {
             repaint_counter = 0;
-            if (current_screen == SCREEN_DOWNLOAD) draw_download_dynamic(1);
+            if (current_screen == SCREEN_DOWNLOAD && !dialog_open) draw_download_dynamic(1);
         }
         SetWeakTimer("abs_dl", dl_pump_cb, 100);
         return;
@@ -1571,63 +1940,103 @@ static void dl_pump_cb(void)
  * player recorded since last time. It therefore also captures listening done
  * entirely outside this app, which live polling never could.
  */
+static int push_progress(const char *item_id, double pos, double duration)
+{
+    char url[ABS_MAX_URL + 96];
+    char body[256];
+    abs_http_response res;
+
+    if (abs_url_progress(&config, item_id, url, sizeof url) == 0) return 0;
+    if (abs_build_progress_body(pos, duration, body, sizeof body) == 0) return 0;
+
+    if (!abs_http_patch_json(&config, url, body, config.token, &res, 64 * 1024)) {
+        abs_log("sync: %s failed (%s)", item_id, res.error);
+        return 0;
+    }
+
+    long st = res.status;
+    abs_http_free(&res);
+    if (st >= 400) {
+        abs_log("sync: %s -> HTTP %ld", item_id, st);
+        return 0;
+    }
+    return 1;
+}
+
+/* Record a position as dealt with, so it is not looked at again. */
+static void mark_synced(const char *item_id, double pos)
+{
+    const abs_download *entry = abs_manifest_find(&manifest, item_id);
+    if (entry == NULL) return;
+
+    abs_download updated = *entry;
+    updated.synced_pos = pos;
+    abs_manifest_put(&manifest, &updated);
+}
+
 static void sync_progress(void)
 {
-    static abs_pb_state states[ABS_MAX_PB_BOOKS];
+    read_positions();
+    conflict_count = conflict_index = 0;
 
-    int n = abs_pbdb_read_states(states, ABS_MAX_PB_BOOKS);
-    if (n <= 0) return;
+    int pushed = 0, dirty = 0, checked = 0, failed = 0;
 
-    int pushed = 0, dirty = 0, checked = 0;
-
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < pb_count; i++) {
         const abs_download *entry =
-            abs_manifest_find_by_path(&manifest, states[i].path);
+            abs_manifest_find_by_path(&manifest, pb_states[i].path);
         if (entry == NULL) continue;      /* not something we downloaded */
         checked++;
 
         /* Prefer the server's duration: it is authoritative, and the
          * firmware's is derived from the file. */
         double duration = (entry->duration > 0) ? entry->duration
-                                                : states[i].duration;
-        double pos = abs_sync_position_seconds(states[i].raw_loc, duration);
+                                                : pb_states[i].duration;
+        double pos = abs_sync_position_seconds(pb_states[i].raw_loc, duration);
 
         if (!abs_sync_should_push(pos, entry->synced_pos)) continue;
 
-        char url[ABS_MAX_URL + 96];
-        char body[256];
-        if (abs_url_progress(&config, entry->item_id, url, sizeof url) == 0) continue;
-        if (abs_build_progress_body(pos, duration, body, sizeof body) == 0) continue;
+        /* Another device may have played on meanwhile. Not knowing counts as
+         * a reason to wait: the position is still here at the next launch. */
+        double server = 0;
+        int finished = 0;
+        int known = fetch_server_progress(entry->item_id, &server, &finished);
+        if (known < 0) { failed++; continue; }
 
-        abs_http_response res;
-        if (!abs_http_patch_json(&config, url, body, config.token, &res,
-                                 64 * 1024)) {
-            abs_log("sync: %s failed (%s)", entry->title, res.error);
+        abs_sync_action todo = known
+            ? abs_sync_decide(pos, entry->synced_pos, server, finished, duration)
+            : ABS_SYNC_PUSH;
+        abs_log("sync: %s here %.0fs (raw %.0f), last sent %.0fs, server %.0fs%s -> %d",
+                entry->title, pos, pb_states[i].raw_loc, entry->synced_pos,
+                server, finished ? " finished" : "", (int)todo);
+
+        if (todo == ABS_SYNC_ASK) {
+            if (conflict_count < (int)(sizeof conflicts / sizeof conflicts[0])) {
+                sync_conflict *c = &conflicts[conflict_count++];
+                snprintf(c->item_id, sizeof c->item_id, "%s", entry->item_id);
+                snprintf(c->title, sizeof c->title, "%s", entry->title);
+                c->local = pos;
+                c->server = server;
+                c->duration = duration;
+                c->finished = finished;
+            }
             continue;
         }
 
-        long st = res.status;
-        abs_http_free(&res);
-
-        if (st >= 400) {
-            abs_log("sync: %s -> HTTP %ld", entry->title, st);
-            continue;
+        if (todo == ABS_SYNC_PUSH) {
+            if (!push_progress(entry->item_id, pos, duration)) { failed++; continue; }
+            pushed++;
         }
-
-        abs_log("sync: %s at %.0fs (raw %.0f)", entry->title, pos,
-                states[i].raw_loc);
-
-        /* Record what we sent so the same position is not pushed again. */
-        abs_download updated = *entry;
-        updated.synced_pos = pos;
-        abs_manifest_put(&manifest, &updated);
+        mark_synced(entry->item_id, pos);
         dirty = 1;
-        pushed++;
     }
 
     if (dirty) manifest_save();
 
-    if (pushed > 0) {
+    if (failed > 0) {
+        snprintf(status_message, sizeof status_message,
+                 "Progress for %d book%s could not be sent. Next time.",
+                 failed, failed == 1 ? "" : "s");
+    } else if (pushed > 0) {
         snprintf(status_message, sizeof status_message,
                  "Synced progress for %d book%s.", pushed, pushed == 1 ? "" : "s");
     } else if (checked > 0) {
@@ -1637,8 +2046,59 @@ static void sync_progress(void)
     }
 }
 
+static void ask_next_conflict(void);
+
+static void conflict_cb(void)
+{
+    if (conflict_index >= conflict_count) return;
+    const sync_conflict *c = &conflicts[conflict_index++];
+
+    if (!conflict_push || push_progress(c->item_id, c->local, c->duration)) {
+        mark_synced(c->item_id, c->local);
+        manifest_save();
+    } else {
+        Message(ICON_WARNING, "Not sent",
+                "The position could not be sent. The app will ask again next time.",
+                3000);
+    }
+    ask_next_conflict();
+}
+
+static void conflict_answered(int button)
+{
+    dialog_open = 0;
+    if (button != 1 && button != 2) return;   /* closed: ask at next launch */
+
+    conflict_push = (button == 2);
+    /* The request blocks, so not from inside the handler. */
+    SetWeakTimer("abs_conflict", conflict_cb, 200);
+}
+
+static void ask_next_conflict(void)
+{
+    static char text[768];
+
+    if (conflict_index >= conflict_count || dialog_open) return;
+    const sync_conflict *c = &conflicts[conflict_index];
+
+    char here[32], there[32];
+    abs_format_duration(c->local, here, sizeof here);
+    abs_format_duration(c->server, there, sizeof there);
+    if (c->finished) snprintf(there, sizeof there, "finished");
+
+    snprintf(text, sizeof text,
+             "%s\n\nOn the server: %s\nOn this reader: %s\n\n"
+             "Another device is further on. Which position should the server keep?",
+             c->title, there, here);
+
+    dialog_open = 1;
+    Dialog(ICON_QUESTION, "Listening position", text, "Server", "This reader",
+           conflict_answered);
+}
+
 static void sync_cb(void)
 {
+    if (dialog_open) return;
     sync_progress();
 
     /*
@@ -1646,14 +2106,15 @@ static void sync_cb(void)
      * refreshes back to back on every launch -- the list, then this -- to
      * change one line of text.
      */
-    if (current_screen == SCREEN_LIBRARIES && status_message[0]) {
-        int y = header_h + row_h / 3;
-        FillArea(0, y, screen_w, row_h / 2, WHITE);
+    if (current_screen == SCREEN_LIBRARIES && status_message[0] && row_count > 0) {
+        FillArea(0, status_y, screen_w, row_h / 2, WHITE);
         SetFont(font_hint, DGRAY);
-        DrawTextRect(margin, y, screen_w - margin * 2, row_h / 2,
+        DrawTextRect(margin, status_y, screen_w - margin * 2, row_h / 2,
                      status_message, ALIGN_LEFT | DOTS);
-        PartialUpdate(0, y, screen_w, row_h / 2);
+        PartialUpdate(0, status_y, screen_w, row_h / 2);
     }
+
+    ask_next_conflict();
 }
 
 static void autofetch_cb(void)
@@ -1765,10 +2226,21 @@ static void go_back(void)
         current_screen = SCREEN_LIBRARIES;
         draw_current_screen();
         break;
+    case SCREEN_LOCAL:
+        current_screen = SCREEN_DOWNLOADS;
+        draw_current_screen();
+        break;
+    case SCREEN_DOWNLOADS:
+        if (library_count < 0) { CloseApp(); break; }
+        current_screen = SCREEN_LIBRARIES;
+        draw_current_screen();
+        break;
     case SCREEN_SETUP:
         if (config.token[0] && library_count >= 0) {
             current_screen = SCREEN_LIBRARIES;
             draw_current_screen();
+        } else if (manifest.count > 0) {
+            show_downloads();
         } else {
             CloseApp();
         }
@@ -1821,9 +2293,155 @@ static void turn_page(int step)
         draw_current_screen();
         break;
 
+    case SCREEN_DOWNLOADS:
+        if (downloads_page + step < 0 || downloads_page + step >= downloads_pages) return;
+        downloads_page += step;
+        draw_current_screen();
+        break;
+
     default:
         break;                              /* setup and download: one page */
     }
+}
+
+/*
+ * Hand a file to the firmware player. That terminates this app -- it is how
+ * the platform works, not a failure -- so save first.
+ */
+static void play_file(const char *path)
+{
+    /*
+     * OpenBook routes through the firmware's file-handler association, so
+     * an .m4b lands in the audiobook app -- at that book, with its
+     * chapters and its own saved position. PlayFile goes to the music
+     * player instead, which just dropped us on the home screen.
+     */
+    const char *handler = GetFileHandler(path);
+    abs_log("handing off: %s (handler: %s)", path, handler ? handler : "(none)");
+
+    save_state();
+    manifest_save();
+
+    int rc = OpenBook(path, NULL, 0);
+    abs_log("OpenBook -> %d", rc);
+
+    if (rc <= 0) {
+        /* Fall back rather than leaving the user with a dead button. */
+        abs_log("OpenBook failed, falling back to PlayFile");
+        PlayFile(path);
+    }
+}
+
+/*
+ * The first audio file of a book, for playing without asking the server.
+ * Numbers compare as numbers, so "Part 2" comes before "Part 10".
+ */
+static int first_audio_file(const char *dir, char *path, size_t path_size)
+{
+    char best[ABS_MAX_NAME] = "";
+    struct dirent *de;
+    DIR *d = opendir(dir);
+
+    if (d == NULL) return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (!abs_is_audio_name(de->d_name) ||
+            strlen(de->d_name) >= sizeof best) continue;
+        if (best[0] == '\0' || strverscmp(de->d_name, best) < 0) {
+            snprintf(best, sizeof best, "%s", de->d_name);
+        }
+    }
+    closedir(d);
+
+    if (best[0] == '\0') return 0;
+    int n = snprintf(path, path_size, "%s/%s", dir, best);
+    return n > 0 && (size_t)n < path_size;
+}
+
+/*
+ * Remove a book's files, and its folder if nothing else is left in it.
+ * Only files this app creates are touched. Returns 1 if the audio is gone.
+ */
+static int delete_files(const char *dir)
+{
+    char path[ABS_MAX_DIR + ABS_MAX_NAME + 8];
+    struct dirent *de;
+    int left = 0;
+
+    if (!abs_is_book_dir(dir)) {
+        abs_log("refusing to delete %s", dir);
+        return 0;
+    }
+
+    DIR *d = opendir(dir);
+    if (d == NULL) return !download_present(dir);
+
+    while ((de = readdir(d)) != NULL) {
+        if (!abs_is_book_file(de->d_name)) continue;
+        int n = snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof path || unlink(path) != 0) {
+            abs_log("could not delete %s", de->d_name);
+            if (abs_is_audio_name(de->d_name)) left++;
+        }
+    }
+    closedir(d);
+
+    rmdir(dir);                     /* fails, rightly, if the user added files */
+    return left == 0;
+}
+
+static void delete_answered(int button)
+{
+    dialog_open = 0;
+    if (button != 2) return;
+
+    const abs_download *e = abs_manifest_find(&manifest, delete_id);
+    if (e == NULL) return;
+
+    if (!delete_files(e->dir)) {
+        Message(ICON_WARNING, "Not deleted",
+                "The files of this book could not be deleted.", 3000);
+        return;
+    }
+
+    abs_log("deleted %s", e->dir);
+    abs_manifest_remove(&manifest, delete_id);
+    manifest_save();
+
+    if (current_screen == SCREEN_LOCAL) current_screen = SCREEN_DOWNLOADS;
+    draw_current_screen();
+}
+
+static void ask_delete(const char *item_id)
+{
+    static char text[768];
+    char size[32];
+
+    const abs_download *e = abs_manifest_find(&manifest, item_id);
+    if (e == NULL || dialog_open) return;
+
+    if (abs_dl_status_get()->state == DL_RUNNING && strcmp(dl_entry.dir, e->dir) == 0) {
+        Message(ICON_WARNING, "Not now", "This book is being downloaded.", 3000);
+        return;
+    }
+
+    snprintf(delete_id, sizeof delete_id, "%s", item_id);
+    abs_format_size(e->size, size, sizeof size);
+
+    /* Its position is found through this record, so deleting it before the
+     * next sync would lose what was listened to since. */
+    read_positions();
+    int unsent = !config.no_sync &&
+                 abs_sync_should_push(local_position(e), e->synced_pos);
+
+    snprintf(text, sizeof text,
+             "%s\n\nThis frees %s on the reader. The book stays on the server.%s",
+             e->title, size,
+             unsent ? "\n\nYour latest listening position has not been sent to "
+                      "the server yet and would be lost." : "");
+
+    dialog_open = 1;
+    Dialog(ICON_QUESTION, "Delete from the reader?", text, "Cancel", "Delete",
+           delete_answered);
 }
 
 static void handle_action(int action)
@@ -1906,11 +2524,6 @@ static void handle_action(int action)
         break;
 
     case ACT_PLAY: {
-        /*
-         * Handing a file to the firmware player terminates this app -- that is
-         * how the platform works, not a failure. Save first so relaunching
-         * comes back here, and let the player own the screen.
-         */
         const abs_download *have = abs_manifest_find(&manifest, detail.id);
         if (have == NULL) break;
 
@@ -1924,32 +2537,51 @@ static void handle_action(int action)
         char path[ABS_MAX_DIR + ABS_MAX_NAME + 8];
         abs_sanitize_component(detail.tracks[0].filename, safe_name, sizeof safe_name);
         snprintf(path, sizeof path, "%s/%s", have->dir, safe_name);
-
-        /*
-         * OpenBook routes through the firmware's file-handler association, so
-         * an .m4b lands in the audiobook app -- at that book, with its
-         * chapters and its own saved position. PlayFile goes to the music
-         * player instead, which just dropped us on the home screen.
-         *
-         * Either way this app is terminated, so save first.
-         */
-        const char *handler = GetFileHandler(path);
-        abs_log("handing off: %s (handler: %s)", path,
-                handler ? handler : "(none)");
-
-        save_state();
-        manifest_save();
-
-        int rc = OpenBook(path, NULL, 0);
-        abs_log("OpenBook -> %d", rc);
-
-        if (rc <= 0) {
-            /* Fall back rather than leaving the user with a dead button. */
-            abs_log("OpenBook failed, falling back to PlayFile");
-            PlayFile(path);
-        }
+        play_file(path);
         break;
     }
+
+    case ACT_PLAY_LOCAL: {
+        const abs_download *have = abs_manifest_find(&manifest, local_id);
+        char path[ABS_MAX_DIR + ABS_MAX_NAME + 8];
+        if (have == NULL) break;
+
+        if (!first_audio_file(have->dir, path, sizeof path)) {
+            Message(ICON_WARNING, "Nothing to play",
+                    "The files of this book are gone.", 3000);
+            break;
+        }
+        play_file(path);
+        break;
+    }
+
+    case ACT_DELETE:
+        ask_delete(detail.id);
+        break;
+
+    case ACT_DELETE_LOCAL:
+        ask_delete(local_id);
+        break;
+
+    case ACT_DOWNLOADS:
+        downloads_page = 0;
+        status_message[0] = '\0';
+        show_downloads();
+        break;
+
+    case ACT_CONNECT:
+        draw_busy("Connecting to Wi-Fi...");
+        SetWeakTimer("abs_autofetch", autofetch_cb, 200);
+        break;
+
+    case ACT_TOGGLE_SYNC:
+        config.no_sync = !config.no_sync;
+        if (!config_save()) {
+            config.no_sync = !config.no_sync;
+            Message(ICON_WARNING, "Not saved", "The setting could not be saved.", 3000);
+        }
+        draw_current_screen();
+        break;
 
     case ACT_SEARCH:
         search_input[0] = '\0';
@@ -1983,7 +2615,14 @@ static void handle_action(int action)
         break;
 
     default:
-        if (action >= ACT_PICK_ITEM_BASE) {
+        if (action >= ACT_PICK_LOCAL_BASE) {
+            int i = action - ACT_PICK_LOCAL_BASE;
+            if (i >= 0 && i < manifest.count) {
+                snprintf(local_id, sizeof local_id, "%s", manifest.items[i].item_id);
+                current_screen = SCREEN_LOCAL;
+                draw_current_screen();
+            }
+        } else if (action >= ACT_PICK_ITEM_BASE) {
             int i = action - ACT_PICK_ITEM_BASE;
             if (i >= 0 && i < item_count) defer_detail(items[i].id);
         } else if (action >= ACT_PICK_LIBRARY_BASE) {

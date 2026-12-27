@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <string.h>
+#include <strings.h>
 
 /* Illegal on FAT32, plus a few that confuse shell-ish consumers on device. */
 static int is_forbidden(unsigned char c)
@@ -60,4 +61,42 @@ size_t abs_sanitize_component(const char *in, char *out, size_t out_size)
 
     out[w] = '\0';
     return w;
+}
+
+int abs_is_book_dir(const char *dir)
+{
+    static const char root[] = ABS_AUDIO_DIR "/";
+
+    if (dir == NULL || strncmp(dir, root, sizeof root - 1) != 0) return 0;
+
+    const char *name = dir + sizeof root - 1;
+    if (name[0] == '\0' || strchr(name, '/') != NULL) return 0;
+    return strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+}
+
+int abs_is_audio_name(const char *name)
+{
+    static const char *const ext[] = {
+        "m4b", "m4a", "mp3", "mp4", "aac", "ogg", "oga", "opus", "flac",
+        "wav", "wma", "webm", "mka", "aiff"
+    };
+
+    if (name == NULL || name[0] == '.') return 0;
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL) return 0;
+
+    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++) {
+        if (strcasecmp(dot + 1, ext[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+int abs_is_book_file(const char *name)
+{
+    if (name == NULL) return 0;
+    if (abs_is_audio_name(name)) return 1;
+    if (strcmp(name, "cover.jpg") == 0 || strcmp(name, "cover.png") == 0) return 1;
+
+    size_t len = strlen(name);
+    return len > 5 && strcmp(name + len - 5, ".part") == 0;
 }

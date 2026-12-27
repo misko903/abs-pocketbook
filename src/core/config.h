@@ -10,6 +10,7 @@ typedef struct {
     char server[ABS_MAX_URL];   /* e.g. "https://abs.example.com" (no trailing /) */
     char token[ABS_MAX_TOKEN];  /* ABS API key */
     int  insecure;              /* 1 = skip TLS verification (self-signed certs) */
+    int  no_sync;               /* 1 = do not send listening progress */
 } abs_config;
 
 /* Result of validating a config before use. */

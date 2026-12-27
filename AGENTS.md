@@ -58,7 +58,7 @@ rectangles, so geometry and hit area cannot disagree.
 
 **`DrawRectRound()` takes `(x, y, w, h, color, flags)`, not a radius.** The header leaves the
 arguments unnamed. It draws four 5 px bars and a broken-looking bottom edge; use
-`draw_frame` in `main.c`.
+`fill_round` in `main.c`, or better one of the `draw_button` helpers.
 
 **The player getters crash if no player exists.** `GetPlayerState`, `GetTrackPosition`,
 `GetTrackSize`, `GetCurrentTrack` all kill the app if called before a player is running.
