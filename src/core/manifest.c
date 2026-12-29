@@ -198,3 +198,40 @@ size_t abs_manifest_dir_for(const char *author, const char *title,
     }
     return (size_t)n;
 }
+
+#define EBOOK_PREFIX "ebook:"
+
+void abs_ebook_key(const char *item_id, char *out, size_t out_size)
+{
+    snprintf(out, out_size, EBOOK_PREFIX "%s", item_id);
+}
+
+const char *abs_key_item(const char *key)
+{
+    size_t n = sizeof EBOOK_PREFIX - 1;
+    return strncmp(key, EBOOK_PREFIX, n) == 0 ? key + n : key;
+}
+
+size_t abs_manifest_ebook_path(const char *author, const char *title,
+                               const char *format, char *out, size_t out_size)
+{
+    char name[ABS_MAX_NAME * 2 + 4];
+    char safe[200];             /* room for ".epub.part" within 255 bytes */
+
+    snprintf(name, sizeof name, "%s%s%s", author, author[0] ? " - " : "", title);
+    size_t len = abs_sanitize_component(name, safe, sizeof safe);
+
+    /* Cut in the middle of a letter? Drop what is left of it. */
+    if (len + 1 >= sizeof safe) {
+        size_t start = len;
+        while (start > 0 && ((unsigned char)safe[start - 1] & 0xC0) == 0x80) start--;
+        if (start > 0 && (unsigned char)safe[start - 1] >= 0xC0) safe[start - 1] = '\0';
+    }
+
+    int n = snprintf(out, out_size, "%s/%s.%s", ABS_EBOOK_DIR, safe, format);
+    if (n < 0 || (size_t)n >= out_size) {
+        if (out_size > 0) out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n;
+}

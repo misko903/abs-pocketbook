@@ -15,6 +15,9 @@
  * an absolute file path (`book_state.read_position`), so this is what lets us
  * turn "the user is 39 seconds into /mnt/ext1/Audio Books/X/Y.m4b" back into
  * an Audiobookshelf item id at sync time.
+ *
+ * An e-book is a record of its own, since a book can have both: `item_id` is
+ * then what abs_ebook_key() made, and `dir` is the path of the file.
  */
 typedef struct {
     char      item_id[ABS_MAX_ID];
@@ -65,5 +68,18 @@ const abs_download *abs_manifest_find_by_path(const abs_manifest *m,
  */
 size_t abs_manifest_dir_for(const char *author, const char *title,
                             char *out, size_t out_size);
+
+/* The manifest key of an item's e-book. */
+void abs_ebook_key(const char *item_id, char *out, size_t out_size);
+
+/* The server's item id out of a manifest key, for either kind of record. */
+const char *abs_key_item(const char *key);
+
+/*
+ * Build the path of an e-book: "<author> - <title>.<format>" under
+ * ABS_EBOOK_DIR. Returns length written, or 0 if it would not fit.
+ */
+size_t abs_manifest_ebook_path(const char *author, const char *title,
+                               const char *format, char *out, size_t out_size);
 
 #endif /* ABS_MANIFEST_H */

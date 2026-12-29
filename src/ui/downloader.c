@@ -178,7 +178,7 @@ static int start_track(int index)
 
     out_file = fopen(part_path, resume_from > 0 ? "ab" : "wb");
     if (out_file == NULL) {
-        finish(DL_FAILED, tr("Could not write to the audiobook folder."));
+        finish(DL_FAILED, tr("Could not write to the folder of the book."));
         return 0;
     }
 
@@ -267,7 +267,7 @@ int abs_dl_start(const abs_config *cfg, const abs_item_detail *item,
     if (!make_dirs(target_dir)) {
         status.state = DL_FAILED;
         snprintf(status.message, sizeof status.message, "%s",
-                 tr("Could not create the audiobook folder."));
+                 tr("Could not create the folder of the book."));
         return 0;
     }
 

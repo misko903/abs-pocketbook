@@ -25,6 +25,12 @@
 #define ABS_AUDIO_DIR  "/mnt/ext1/Audio Books"
 
 /*
+ * Where e-books go. The firmware's library shows books from the whole storage;
+ * this only keeps them together.
+ */
+#define ABS_EBOOK_DIR  "/mnt/ext1/Books"
+
+/*
  * Make `in` safe to use as a single FAT32 path component.
  *
  * Replaces the characters FAT32 and the PocketBook library indexer choke on,
@@ -58,5 +64,14 @@ int abs_is_audio_name(const char *name);
 
 /* Something this app puts in a book folder: audio, a ".part", or the cover. */
 int abs_is_book_file(const char *name);
+
+/* A format the server knows and PocketBook reads: epub, pdf, mobi, ... */
+int abs_is_ebook_name(const char *name);
+
+/*
+ * Is `path` an e-book directly in ABS_EBOOK_DIR? Asked before deleting, as
+ * abs_is_book_dir is.
+ */
+int abs_is_ebook_path(const char *path);
 
 #endif /* ABS_PATHS_H */

@@ -7,6 +7,7 @@
 
 #define ABS_MAX_ID    64
 #define ABS_MAX_NAME  256
+#define ABS_MAX_FORMAT 8      /* "epub" */
 
 /*
  * Endpoint URL builders.
@@ -62,6 +63,7 @@ typedef struct {
     char   title[ABS_MAX_NAME];
     char   author[ABS_MAX_NAME];
     double duration;        /* seconds */
+    char   ebook[ABS_MAX_FORMAT];   /* format of its e-book, "" = none */
 } abs_item;
 
 #define ABS_MAX_TRACKS 64
@@ -92,6 +94,9 @@ typedef struct {
     abs_track tracks[ABS_MAX_TRACKS];
     int       track_count;
     long long tracks_total_size;      /* sum, for "download 312 MB?" */
+
+    abs_track ebook;                  /* the main e-book; no ino = none */
+    char      ebook_format[ABS_MAX_FORMAT];
 } abs_item_detail;
 
 /*

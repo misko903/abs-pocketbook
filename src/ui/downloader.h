@@ -24,7 +24,8 @@ typedef struct {
 } abs_dl_status;
 
 /*
- * Begin downloading every track of `item` into `dir`.
+ * Begin downloading every track of `item` into `dir`. An e-book is an item
+ * whose only track is the e-book.
  *
  * Returns 1 if the transfer started. The transfer itself makes no progress
  * until abs_dl_pump() is called: this is deliberately a state machine driven

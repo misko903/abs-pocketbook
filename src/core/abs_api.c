@@ -330,6 +330,32 @@ static void copy_year_field(const cJSON *obj, const char *key,
     }
 }
 
+/* ino is a number in some payloads and a string in others. */
+static void copy_ino_field(const cJSON *file, char *dst, size_t dst_size)
+{
+    const cJSON *ino = cJSON_GetObjectItemCaseSensitive(file, "ino");
+
+    dst[0] = '\0';
+    if (cJSON_IsString(ino) && ino->valuestring != NULL) {
+        snprintf(dst, dst_size, "%s", ino->valuestring);
+    } else if (cJSON_IsNumber(ino)) {
+        snprintf(dst, dst_size, "%lld", (long long)ino->valuedouble);
+    }
+}
+
+/* The format becomes a file extension here, so only known ones pass. */
+static void copy_ebook_format(const cJSON *obj, char *dst, size_t dst_size)
+{
+    char name[ABS_MAX_FORMAT + 2];
+
+    copy_string_field(obj, "ebookFormat", dst, dst_size);
+    for (char *p = dst; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+    }
+    snprintf(name, sizeof name, "x.%s", dst);
+    if (!abs_is_ebook_name(name)) dst[0] = '\0';
+}
+
 /* Pull one abs_item out of a library-item object. 0 if unusable. */
 static int item_from_json(const cJSON *entry, abs_item *item)
 {
@@ -341,6 +367,7 @@ static int item_from_json(const cJSON *entry, abs_item *item)
     const cJSON *media = cJSON_GetObjectItemCaseSensitive(entry, "media");
     if (cJSON_IsObject(media)) {
         item->duration = number_field(media, "duration");
+        copy_ebook_format(media, item->ebook, sizeof item->ebook);
 
         const cJSON *meta = cJSON_GetObjectItemCaseSensitive(media, "metadata");
         if (cJSON_IsObject(meta)) {
@@ -557,13 +584,7 @@ int abs_parse_item_detail(const char *json, abs_item_detail *out)
                 abs_track t;
                 memset(&t, 0, sizeof t);
 
-                /* ino is a number in some payloads and a string in others. */
-                const cJSON *ino = cJSON_GetObjectItemCaseSensitive(entry, "ino");
-                if (cJSON_IsString(ino) && ino->valuestring != NULL) {
-                    snprintf(t.ino, sizeof t.ino, "%s", ino->valuestring);
-                } else if (cJSON_IsNumber(ino)) {
-                    snprintf(t.ino, sizeof t.ino, "%lld", (long long)ino->valuedouble);
-                }
+                copy_ino_field(entry, t.ino, sizeof t.ino);
                 if (t.ino[0] == '\0') continue;   /* cannot be fetched */
 
                 t.duration = number_field(entry, "duration");
@@ -580,6 +601,17 @@ int abs_parse_item_detail(const char *json, abs_item_detail *out)
 
                 out->tracks_total_size += t.size;
                 out->tracks[out->track_count++] = t;
+            }
+        }
+
+        const cJSON *ebook = cJSON_GetObjectItemCaseSensitive(media, "ebookFile");
+        if (cJSON_IsObject(ebook)) {
+            copy_ebook_format(ebook, out->ebook_format, sizeof out->ebook_format);
+            if (out->ebook_format[0]) copy_ino_field(ebook, out->ebook.ino, sizeof out->ebook.ino);
+
+            const cJSON *meta = cJSON_GetObjectItemCaseSensitive(ebook, "metadata");
+            if (cJSON_IsObject(meta)) {
+                out->ebook.size = (long long)number_field(meta, "size");
             }
         }
     }

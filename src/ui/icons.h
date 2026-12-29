@@ -20,6 +20,7 @@ typedef enum {
     UI_ICON_SERIES,
     UI_ICON_NARRATOR,
     UI_ICON_TAG,
+    UI_ICON_EBOOK,
     UI_ICON_COUNT
 } ui_icon;
 

@@ -10,6 +10,7 @@ not made by the Audiobookshelf project or by PocketBook. What is different here:
 - updates from inside the app,
 - downloaded books work without Wi-Fi and can be deleted, newer progress on the server is
   not overwritten,
+- e-books of the library can be downloaded and opened in the reader's own app,
 - a library can be browsed by genre, author, series, narrator or tag,
 - looks like the reader's own apps and speaks its language: English, Slovak, Czech, German,
   Polish, French, Spanish and Italian.
@@ -42,6 +43,8 @@ app could — so books are downloaded where the firmware indexes them, and opene
 - **Download books** with a progress bar and cancel, resuming interrupted transfers rather
   than starting a 300 MB file over. Sleep is held off while transferring, free space is
   checked first, and a cover is written alongside the audio.
+- **E-books too.** A book with an EPUB, PDF, MOBI, AZW3, CBR or CBZ can be downloaded to the
+  `Books` folder and read in the reader's own app. The reading position is not synced.
 - **Play in the stock audiobook app**, at the right book, with chapters.
 - **Progress syncs back to Audiobookshelf** on launch — including listening you did
   entirely outside this app, straight from the native player.

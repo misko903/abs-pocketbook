@@ -14,8 +14,11 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "core/abs_api.h"
@@ -88,7 +91,7 @@ enum { ACT_NONE = 0, ACT_EDIT_SERVER, ACT_EDIT_ADMIN_USER, ACT_EDIT_ADMIN_PASS,
        ACT_DOWNLOAD, ACT_CANCEL_DL, ACT_PLAY,
        ACT_SEARCH,
        ACT_DOWNLOADS, ACT_CONNECT, ACT_TOGGLE_SYNC,
-       ACT_PLAY_LOCAL, ACT_DELETE, ACT_DELETE_LOCAL, ACT_UPDATE, ACT_EXIT,
+       ACT_PLAY_LOCAL, ACT_EBOOK, ACT_DELETE, ACT_DELETE_LOCAL, ACT_UPDATE, ACT_EXIT,
        ACT_PICK_LIBRARY_BASE = 1000,     /* + index into `libraries` */
        ACT_PICK_ITEM_BASE    = 2000,     /* + index into `items` */
        ACT_PICK_LOCAL_BASE   = 3000,     /* + index into `manifest` */
@@ -167,6 +170,7 @@ static int cover_load_index;        /* progressive load cursor */
 /* Position restored from the previous run, consumed as we navigate back to it. */
 static abs_state restore;
 static int restoring;
+static char opening[ABS_MAX_DIR];    /* e-book to open after a restart, "" = none */
 
 static abs_manifest manifest;
 
@@ -314,6 +318,9 @@ static int config_save(void)
  */
 static void save_state(void)
 {
+    /* Here only to open a book: the place is what the last process saved. */
+    if (opening[0]) return;
+
     abs_state st;
     char buf[2048];
 
@@ -342,7 +349,10 @@ static void save_state(void)
 /* Does this download still exist on disk? The native player can delete it. */
 static int download_present(const char *dir)
 {
+    struct stat st;
+
     if (dir == NULL || dir[0] == '\0') return 0;
+    if (abs_is_ebook_path(dir)) return stat(dir, &st) == 0 && st.st_size > 0;
 
     DIR *d = opendir(dir);
     if (d == NULL) return 0;
@@ -384,6 +394,33 @@ static void manifest_save(void)
     if (f == NULL) { abs_log("could not write manifest"); return; }
     fwrite(buf, 1, n, f);
     fclose(f);
+}
+
+/* The record of an item's e-book, NULL if it is not on the reader. */
+static const abs_download *ebook_find(const char *item_id)
+{
+    char key[ABS_MAX_ID];
+    abs_ebook_key(item_id, key, sizeof key);
+    return abs_manifest_find(&manifest, key);
+}
+
+/* "epub" -> "EPUB" */
+static const char *format_label(const char *format)
+{
+    static char out[ABS_MAX_FORMAT];
+    size_t i = 0;
+
+    for (; format[i] && i + 1 < sizeof out; i++) {
+        out[i] = (char)toupper((unsigned char)format[i]);
+    }
+    out[i] = '\0';
+    return out;
+}
+
+/* The format of a downloaded e-book, by its file; "" for an audiobook. */
+static const char *file_format(const char *path)
+{
+    return abs_is_ebook_path(path) ? format_label(strrchr(path, '.') + 1) : "";
 }
 
 static void load_state(void)
@@ -1024,11 +1061,18 @@ static void draw_book_row(int y, const char *id, const char *dir,
 
 static void draw_item_row(int i, int y)
 {
-    char meta[64];
+    const char *format = format_label(items[i].ebook);
+    char meta[64], dur[32];
 
-    abs_format_duration(items[i].duration, meta, sizeof meta);
+    abs_format_duration(items[i].duration, dur, sizeof dur);
+    if (format[0] && items[i].duration > 0) {
+        snprintf(meta, sizeof meta, "%s · %s", dur, format);
+    } else {
+        snprintf(meta, sizeof meta, "%s", format[0] ? format : dur);
+    }
     draw_book_row(y, items[i].id, NULL, items[i].title, items[i].author, meta,
-                  abs_manifest_find(&manifest, items[i].id) != NULL);
+                  abs_manifest_find(&manifest, items[i].id) != NULL ||
+                  ebook_find(items[i].id) != NULL);
 }
 
 static const char *group_title(abs_group group)
@@ -1227,8 +1271,16 @@ static int draw_book_head(const ibitmap *cover, const char *title,
     return y + margin / 2;
 }
 
+/* Nothing to listen to, only an e-book? */
+static int detail_is_ebook(void)
+{
+    return detail.track_count == 0 && detail.ebook.ino[0] != '\0';
+}
+
 static void draw_detail_screen(void)
 {
+    int only_ebook = detail_is_ebook();
+    int with_ebook = !only_ebook && detail.ebook.ino[0] != '\0';
     static char facts[5][160];
     char dur[32], size[32], pos[32];
 
@@ -1243,12 +1295,16 @@ static void draw_detail_screen(void)
         snprintf(facts[0], sizeof facts[0], tr("Read by: %s"), detail.narrator);
     }
     snprintf(facts[1], sizeof facts[1], "%s", detail.series);
-    snprintf(facts[2], sizeof facts[2], "%s · %s%s%s", dur, size,
+    snprintf(facts[2], sizeof facts[2], "%s · %s%s%s",
+             only_ebook ? format_label(detail.ebook_format) : dur, size,
              detail.published_year[0] ? " · " : "", detail.published_year);
-    snprintf(facts[3], sizeof facts[3], tr("Files: %d · Chapters: %d"),
-             detail.num_tracks, detail.num_chapters);
+    if (!only_ebook) {
+        snprintf(facts[3], sizeof facts[3], tr("Files: %d · Chapters: %d"),
+                 detail.num_tracks, detail.num_chapters);
+    }
     if (server_position == -2) {
-        snprintf(facts[4], sizeof facts[4], "%s", tr("Finished"));
+        snprintf(facts[4], sizeof facts[4], "%s",
+                 only_ebook ? tr("Finished reading") : tr("Finished"));
     } else if (server_position > 0) {
         abs_format_duration(server_position, pos, sizeof pos);
         snprintf(facts[4], sizeof facts[4], tr("Listened: %s of %s"), pos, dur);
@@ -1261,7 +1317,7 @@ static void draw_detail_screen(void)
 
     /* Description fills whatever is left, a page at a time. */
     int w = screen_w - margin * 2;
-    int h = button_y() - margin / 2 - y;
+    int h = button_y() - margin / 2 - y - (with_ebook ? footer_h : 0);
     desc_next = 0;
     if (h > 0 && detail.description[0]) {
         static char shown[ABS_MAX_DESC];
@@ -1299,8 +1355,26 @@ static void draw_detail_screen(void)
         draw_lines(font_sub, DGRAY, margin, y, w, h, tr("No description."));
     }
 
+    /* An audiobook with an e-book beside it: the buttons are for listening. */
+    if (with_ebook) {
+        char value[64];
+        abs_format_size(detail.ebook.size, size, sizeof size);
+        snprintf(value, sizeof value, "%s · %s", format_label(detail.ebook_format), size);
+        draw_menu_row(button_y() - margin / 2 - footer_h, UI_ICON_EBOOK,
+                      ebook_find(detail.id) != NULL ? tr("Read the e-book")
+                                                    : tr("Download the e-book"),
+                      value, ACT_EBOOK);
+    }
+
     /* Always the same buttons; what cannot be used now is gray. */
-    if (abs_manifest_find(&manifest, detail.id) != NULL) {
+    if (only_ebook && ebook_find(detail.id) != NULL) {
+        draw_buttons(tr("Read"), ACT_EBOOK, BTN_MAIN, tr("Delete"), ACT_DELETE, BTN_NORMAL);
+    } else if (only_ebook) {
+        char label[64];
+        abs_format_size(detail.ebook.size, size, sizeof size);
+        snprintf(label, sizeof label, tr("Download (%s)"), size);
+        draw_buttons(label, ACT_EBOOK, BTN_MAIN, tr("Delete"), ACT_NONE, BTN_OFF);
+    } else if (abs_manifest_find(&manifest, detail.id) != NULL) {
         draw_buttons(tr("Play"), ACT_PLAY, BTN_MAIN, tr("Delete"), ACT_DELETE, BTN_NORMAL);
     } else {
         char label[64];
@@ -1461,10 +1535,12 @@ static void draw_downloads_screen(void)
         if (pos > 0 && e->duration > 0) {
             snprintf(meta, sizeof meta, "%s · %d %%", used,
                      (int)(pos * 100 / e->duration));
+        } else if (abs_is_ebook_path(e->dir)) {
+            snprintf(meta, sizeof meta, "%s · %s", file_format(e->dir), used);
         } else {
             snprintf(meta, sizeof meta, "%s", used);
         }
-        draw_book_row(y, e->item_id, e->dir, e->title, e->author, meta, 0);
+        draw_book_row(y, abs_key_item(e->item_id), e->dir, e->title, e->author, meta, 0);
         add_row(y, row_h, ACT_PICK_LOCAL_BASE + i);
         y += row_h;
     }
@@ -1497,25 +1573,29 @@ static void draw_local_screen(void)
     row_count = 0;
     draw_header(tr("Book"), 1, 0);
 
+    int ebook = abs_is_ebook_path(e->dir);
     abs_format_duration(e->duration, dur, sizeof dur);
     abs_format_size(e->size, other, sizeof other);
-    snprintf(facts[0], sizeof facts[0], "%s · %s", dur, other);
+    snprintf(facts[0], sizeof facts[0], "%s · %s", ebook ? file_format(e->dir) : dur, other);
 
     double pos = local_position(e);
-    if (pos > 0) {
+    if (ebook) {
+        facts[1][0] = '\0';
+    } else if (pos > 0) {
         abs_format_duration(pos, other, sizeof other);
         snprintf(facts[1], sizeof facts[1], tr("Listened: %s of %s"), other, dur);
     } else {
         snprintf(facts[1], sizeof facts[1], "%s", tr("Not started on this reader"));
     }
 
-    int y = draw_book_head(abs_cover_get_saved(&config, e->item_id, e->dir,
+    int y = draw_book_head(abs_cover_get_saved(&config, abs_key_item(e->item_id), e->dir,
                                                big_cover_w(), big_cover_h()),
                            e->title, e->author, facts, 2);
     draw_lines(font_sub, DGRAY, margin, y, screen_w - margin * 2, row_h,
-               tr("This book plays without Wi-Fi."));
+               ebook ? tr("This book can be read without Wi-Fi.")
+                     : tr("This book plays without Wi-Fi."));
 
-    draw_buttons(tr("Play"), ACT_PLAY_LOCAL, BTN_MAIN,
+    draw_buttons(ebook ? tr("Read") : tr("Play"), ACT_PLAY_LOCAL, BTN_MAIN,
                  tr("Delete"), ACT_DELETE_LOCAL, BTN_NORMAL);
     finish_screen();
 }
@@ -1544,7 +1624,7 @@ static void draw_current_screen(void)
  * ~30s while the radio wakes and associates), but we can make sure the screen
  * says what is happening instead of looking dead.
  */
-static void draw_busy(const char *msg)
+static void draw_wait(const char *msg, const char *hint)
 {
     ClearScreen();
 
@@ -1559,9 +1639,14 @@ static void draw_busy(const char *msg)
                  ALIGN_CENTER | VALIGN_MIDDLE);
     SetFont(font_sub, DGRAY);
     DrawTextRect(margin, screen_h / 2, screen_w - margin * 2, row_h,
-                 tr("The first connection can take up to a minute."), ALIGN_CENTER);
+                 hint, ALIGN_CENTER);
 
     show_screen();
+}
+
+static void draw_busy(const char *msg)
+{
+    draw_wait(msg, tr("The first connection can take up to a minute."));
 }
 
 static void fail(const char *msg)
@@ -1581,7 +1666,7 @@ static void fail(const char *msg)
  */
 static void show_downloads(void)
 {
-    DIR *d = opendir(ABS_AUDIO_DIR);
+    DIR *d = opendir(ABS_APP_DIR);          /* is the storage there at all? */
     if (d != NULL) {
         int dropped = 0;
         closedir(d);
@@ -1941,10 +2026,16 @@ static void fetch_detail(const char *item_id)
      * Drop it if the files are gone; the screen then offers Download again
      * rather than a Play button that opens nothing.
      */
-    const abs_download *known = abs_manifest_find(&manifest, detail.id);
-    if (known != NULL && !download_present(known->dir)) {
-        abs_log("download vanished, forgetting %s", known->item_id);
-        abs_manifest_remove(&manifest, detail.id);
+    const abs_download *known[2] = { ebook_find(detail.id),
+                                     abs_manifest_find(&manifest, detail.id) };
+    int gone[2];
+    for (int i = 0; i < 2; i++) gone[i] = known[i] != NULL && !download_present(known[i]->dir);
+    if (gone[0] || gone[1]) {
+        char key[ABS_MAX_ID];
+        abs_log("download vanished, forgetting %s", detail.id);
+        abs_ebook_key(detail.id, key, sizeof key);
+        if (gone[0]) abs_manifest_remove(&manifest, key);
+        if (gone[1]) abs_manifest_remove(&manifest, detail.id);
         manifest_save();
     }
 
@@ -2231,8 +2322,10 @@ static void dl_pump_cb(void)
 
     if (st->state == DL_DONE && dl_entry.item_id[0] != '\0') {
         /* Drop the cover in beside the audio. Usually free -- the disk cache
-         * is already warm from viewing the book. */
-        abs_cover_save_beside(&config, dl_entry.item_id, dl_entry.dir);
+         * is already warm from viewing the book. An e-book has its own, and
+         * the firmware's library wants to hear about it. */
+        if (abs_is_ebook_path(dl_entry.dir)) BookReady(dl_entry.dir);
+        else abs_cover_save_beside(&config, dl_entry.item_id, dl_entry.dir);
 
         dl_entry.size = st->done_bytes;
         abs_manifest_put(&manifest, &dl_entry);
@@ -2759,6 +2852,95 @@ static void play_file(const char *path)
     }
 }
 
+/* ----------------------------------------------------- opening an e-book -- */
+
+#define APP_LAUNCHER  "/mnt/ext1/applications/AudioPocketShelf.app"
+#define OPEN_PATH     "/tmp/audiopocketshelf-open"
+#define OPEN_PAUSE_MS 3000
+#define OPEN_TRIES    20            /* with the pauses about a minute */
+
+/* Start this app anew and close this process. 0 if the firmware cannot. */
+static int restart_app(void)
+{
+    typedef int (*new_task_fn)(const char *, const char *const[], const char *,
+                               const char *, const ibitmap *, unsigned int);
+    static const char *const args[] = { APP_LAUNCHER, NULL };
+    new_task_fn new_task;
+
+    /* Not in every firmware, so it must not be needed to start the program. */
+    *(void **)&new_task = dlsym(RTLD_DEFAULT, "NewTask");
+    int rc = new_task == NULL ? -1
+        : new_task(APP_LAUNCHER, args, "audiopocketshelf", "AudioPocketShelf",
+                   NULL, TASK_MAKEACTIVE);
+    abs_log("restart: NewTask -> %d", rc);
+    if (rc < 0) return 0;
+    CloseApp();
+    return 1;
+}
+
+/*
+ * The reader appears only when this app is gone, so it closes on success (0).
+ *
+ * The firmware refuses a book that this very process has downloaded, however
+ * long one waits, and opens it at once for a new one. So a refused book is left
+ * in OPEN_PATH for a restarted app, see open_after_restart.
+ */
+static void open_ebook(const char *path)
+{
+    save_state();
+    manifest_save();
+
+    int rc = OpenBook(path, "", 0);
+    abs_log("open %s -> %d", path, rc);
+    if (rc == 0) { CloseApp(); return; }
+
+    draw_wait(tr("Opening the book..."), "");
+    FILE *f = fopen(OPEN_PATH, "w");
+    if (f != NULL) {
+        int written = fputs(path, f) >= 0;
+        if (fclose(f) == 0 && written && restart_app()) return;
+        unlink(OPEN_PATH);
+    }
+
+    draw_current_screen();
+    Message(ICON_WARNING, tr("Not opened"),
+            tr("The book is in the library of the reader. Open it from there."), 5000);
+}
+
+/* Left by the process before this one. Once, whatever happens next. */
+static void load_opening(void)
+{
+    FILE *f = fopen(OPEN_PATH, "r");
+    if (f == NULL) return;
+
+    size_t n = fread(opening, 1, sizeof opening - 1, f);
+    opening[n] = '\0';
+    fclose(f);
+    unlink(OPEN_PATH);
+    if (!abs_is_ebook_path(opening) || !download_present(opening)) opening[0] = '\0';
+}
+
+static void start_up(void);
+
+static void open_after_restart(void)
+{
+    static int tries;
+
+    if (opening[0] == '\0') return;
+    int rc = OpenBook(opening, "", 0);
+    abs_log("open after restart -> %d, try %d", rc, ++tries);
+    if (rc == 0) { CloseApp(); return; }
+    if (tries < OPEN_TRIES) {
+        SetWeakTimer("abs_open", open_after_restart, OPEN_PAUSE_MS);
+        return;
+    }
+
+    opening[0] = '\0';
+    start_up();
+    Message(ICON_WARNING, tr("Not opened"),
+            tr("The book is in the library of the reader. Open it from there."), 5000);
+}
+
 /*
  * The first audio file of a book, for playing without asking the server.
  * Numbers compare as numbers, so "Part 2" comes before "Part 10".
@@ -2793,6 +2975,8 @@ static int delete_files(const char *dir)
     char path[ABS_MAX_DIR + ABS_MAX_NAME + 8];
     struct dirent *de;
     int left = 0;
+
+    if (abs_is_ebook_path(dir)) return unlink(dir) == 0 || !download_present(dir);
 
     if (!abs_is_book_dir(dir)) {
         abs_log("refusing to delete %s", dir);
@@ -2970,6 +3154,59 @@ static void confirm_update_cb(void)
     abs_update_confirm(ABS_APP_DIR);
 }
 
+/* Download the audio or the e-book of the open book. */
+static void start_download(int ebook)
+{
+    static abs_item_detail item;    /* large for a stack */
+    char dir[ABS_MAX_DIR];
+
+    /* Already downloading? Show it rather than starting a second one on
+     * top of the first. */
+    if (abs_dl_status_get()->state == DL_RUNNING) {
+        current_screen = SCREEN_DOWNLOAD;
+        draw_current_screen();
+        return;
+    }
+
+    /* Capture the book now: `detail` may be a different one by the time
+     * the transfer finishes. */
+    memset(&dl_entry, 0, sizeof dl_entry);
+    size_t fits = ebook
+        ? abs_manifest_ebook_path(detail.author, detail.title, detail.ebook_format,
+                                  dl_entry.dir, sizeof dl_entry.dir)
+        : abs_manifest_dir_for(detail.author, detail.title, dl_entry.dir,
+                               sizeof dl_entry.dir);
+    if (fits == 0) {
+        Message(ICON_WARNING, tr("Cannot download"),
+                tr("That book's title is too long for a folder name."), 3000);
+        return;
+    }
+
+    item = detail;
+    if (ebook) {
+        abs_ebook_key(detail.id, dl_entry.item_id, sizeof dl_entry.item_id);
+        item.track_count = 1;
+        item.tracks[0] = detail.ebook;
+        item.tracks_total_size = detail.ebook.size;
+        snprintf(item.tracks[0].filename, sizeof item.tracks[0].filename, "%s",
+                 strrchr(dl_entry.dir, '/') + 1);
+        snprintf(dir, sizeof dir, "%s", ABS_EBOOK_DIR);
+    } else {
+        snprintf(dl_entry.item_id, sizeof dl_entry.item_id, "%s", detail.id);
+        dl_entry.duration = detail.duration;
+        snprintf(dir, sizeof dir, "%s", dl_entry.dir);
+    }
+    snprintf(dl_entry.title, sizeof dl_entry.title, "%s", detail.title);
+    snprintf(dl_entry.author, sizeof dl_entry.author, "%s", detail.author);
+    dl_entry.track_count = item.track_count;
+
+    if (abs_dl_start(&config, &item, dir)) {
+        SetWeakTimer("abs_dl", dl_pump_cb, 100);
+    }
+    current_screen = SCREEN_DOWNLOAD;
+    draw_current_screen();
+}
+
 static void handle_action(int action)
 {
     switch (action) {
@@ -3009,39 +3246,9 @@ static void handle_action(int action)
         draw_current_screen();
         break;
 
-    case ACT_DOWNLOAD: {
-        /* Already downloading? Show it rather than starting a second one on
-         * top of the first. */
-        if (abs_dl_status_get()->state == DL_RUNNING) {
-            current_screen = SCREEN_DOWNLOAD;
-            draw_current_screen();
-            break;
-        }
-
-        char dir[ABS_MAX_DIR];
-        if (abs_manifest_dir_for(detail.author, detail.title, dir, sizeof dir) == 0) {
-            Message(ICON_WARNING, tr("Cannot download"),
-                    tr("That book's title is too long for a folder name."), 3000);
-            break;
-        }
-
-        /* Capture the book now: `detail` may be a different one by the time
-         * the transfer finishes. */
-        memset(&dl_entry, 0, sizeof dl_entry);
-        snprintf(dl_entry.item_id, sizeof dl_entry.item_id, "%s", detail.id);
-        snprintf(dl_entry.dir, sizeof dl_entry.dir, "%s", dir);
-        snprintf(dl_entry.title, sizeof dl_entry.title, "%s", detail.title);
-        snprintf(dl_entry.author, sizeof dl_entry.author, "%s", detail.author);
-        dl_entry.duration = detail.duration;
-        dl_entry.track_count = detail.track_count;
-
-        if (abs_dl_start(&config, &detail, dir)) {
-            SetWeakTimer("abs_dl", dl_pump_cb, 100);
-        }
-        current_screen = SCREEN_DOWNLOAD;
-        draw_current_screen();
+    case ACT_DOWNLOAD:
+        start_download(0);
         break;
-    }
 
     case ACT_CANCEL_DL:
         abs_dl_cancel();
@@ -3072,6 +3279,10 @@ static void handle_action(int action)
         char path[ABS_MAX_DIR + ABS_MAX_NAME + 8];
         if (have == NULL) break;
 
+        if (abs_is_ebook_path(have->dir) && download_present(have->dir)) {
+            open_ebook(have->dir);
+            break;
+        }
         if (!first_audio_file(have->dir, path, sizeof path)) {
             Message(ICON_WARNING, tr("Nothing to play"),
                     tr("The files of this book are gone."), 3000);
@@ -3081,9 +3292,20 @@ static void handle_action(int action)
         break;
     }
 
-    case ACT_DELETE:
-        ask_delete(detail.id);
+    case ACT_EBOOK: {
+        const abs_download *have = ebook_find(detail.id);
+        if (have != NULL && download_present(have->dir)) open_ebook(have->dir);
+        else start_download(1);
         break;
+    }
+
+    case ACT_DELETE: {
+        char key[ABS_MAX_ID];
+        snprintf(key, sizeof key, "%s", detail.id);
+        if (detail_is_ebook()) abs_ebook_key(detail.id, key, sizeof key);
+        ask_delete(key);
+        break;
+    }
 
     case ACT_DELETE_LOCAL:
         ask_delete(local_id);
@@ -3300,6 +3522,40 @@ static void hold_cb(void)
     else if (pick_row >= 0 && pick_row < row_count) handle_action(rows[pick_row].action);
 }
 
+/*
+ * The first paint. Paint, but never work, inside EVT_SHOW.
+ *
+ * inkview has its own show sequence to finish after this handler
+ * returns. Blocking here (NetConnect, HTTP) stops the panel ever
+ * flushing what we drew -- the screen sits stale until some later
+ * event pumps the loop, which looks exactly like a long hang that
+ * "clears when you press a button". So we paint a status, return
+ * immediately, and do the real work from a timer on the next turn
+ * of the event loop.
+ */
+static void start_up(void)
+{
+    if (opening[0]) {
+        draw_wait(tr("Opening the book..."), "");
+        SetWeakTimer("abs_open", open_after_restart, OPEN_PAUSE_MS);
+    } else if (current_screen == SCREEN_LIBRARIES && library_count < 0) {
+        draw_busy(tr("Connecting to Wi-Fi..."));
+        SetWeakTimer("abs_autofetch", autofetch_cb, 200);
+    } else {
+        draw_current_screen();
+    }
+}
+
+/* A tap or a key while waiting for the book: go on without it. */
+static int cancel_opening(void)
+{
+    if (opening[0] == '\0') return 0;
+    opening[0] = '\0';
+    ClearTimerByName("abs_open");
+    start_up();
+    return 1;
+}
+
 static int main_handler(int type, int par1, int par2)
 {
     /*
@@ -3332,6 +3588,7 @@ static int main_handler(int type, int par1, int par2)
             abs_covers_init();
             load_state();
             manifest_load();
+            load_opening();
             abs_log("config loaded in %lums", abs_now_ms() - t);
         }
 
@@ -3345,32 +3602,15 @@ static int main_handler(int type, int par1, int par2)
 
     case EVT_SHOW: {
         unsigned long t = abs_now_ms();
-        int autofetch = (current_screen == SCREEN_LIBRARIES && library_count < 0);
-
-        /* Paint, but never work, inside EVT_SHOW.
-         *
-         * inkview has its own show sequence to finish after this handler
-         * returns. Blocking here (NetConnect, HTTP) stops the panel ever
-         * flushing what we drew -- the screen sits stale until some later
-         * event pumps the loop, which looks exactly like a long hang that
-         * "clears when you press a button". So we paint a status, return
-         * immediately, and do the real work from a timer on the next turn
-         * of the event loop. */
-        if (autofetch) {
-            draw_busy(tr("Connecting to Wi-Fi..."));
-        } else {
-            draw_current_screen();
-        }
+        start_up();
         abs_log("first paint in %lums (screen %d)", abs_now_ms() - t, current_screen);
 
         SetWeakTimer("abs_confirm", confirm_update_cb, 100);
-        if (autofetch) {
-            SetWeakTimer("abs_autofetch", autofetch_cb, 200);
-        }
         break;
     }
 
     case EVT_POINTERUP:
+        if (cancel_opening()) return 1;
         stop_picking();
         handle_tap(par1, par2);
         return 1;
@@ -3397,6 +3637,7 @@ static int main_handler(int type, int par1, int par2)
 
     case EVT_KEYPRESS:
         abs_log("key 0x%02x on screen %d", par1, current_screen);
+        if (is_navigation_key(par1) && cancel_opening()) return 1;
 
         /*
          * Treat Back and Home alike: the Verse Pro has few physical keys, and

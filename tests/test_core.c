@@ -680,6 +680,63 @@ static void test_download_url(void)
               "https://abs.example.com/api/items/li_1/file/12345/download");
 }
 
+static void test_ebooks(void)
+{
+    static abs_item_detail d;
+    abs_item list[2];
+    char key[ABS_MAX_ID], path[ABS_MAX_DIR], again[ABS_MAX_NAME], longname[600];
+
+    printf("ebooks:\n");
+    check_int("detail", abs_parse_item_detail(
+        "{\"id\":\"li_1\",\"media\":{\"audioFiles\":[],\"metadata\":{\"title\":\"T\"},"
+        "\"ebookFile\":{\"ino\":\"77\",\"ebookFormat\":\"EPUB\","
+        "\"metadata\":{\"filename\":\"x.epub\",\"size\":123456}}}}", &d), 1);
+    check_str("ebook ino", d.ebook.ino, "77");
+    check_str("ebook format", d.ebook_format, "epub");
+    check_int("ebook size", (long)d.ebook.size, 123456);
+    check_int("no audio", d.track_count, 0);
+
+    abs_parse_item_detail("{\"id\":\"li_1\",\"media\":{\"ebookFile\":null}}", &d);
+    check_str("no ebook", d.ebook.ino, "");
+    abs_parse_item_detail("{\"id\":\"li_1\",\"media\":{\"ebookFile\":"
+                          "{\"ino\":7,\"ebookFormat\":\"../sh\"}}}", &d);
+    check_str("odd format is no ebook", d.ebook.ino, "");
+
+    check_int("list", abs_parse_items(
+        "{\"results\":[{\"id\":\"a\",\"media\":{\"ebookFormat\":\"pdf\"}},"
+        "{\"id\":\"b\",\"media\":{\"ebookFormat\":null}}],\"total\":2}", list, 2, NULL), 2);
+    check_str("list format", list[0].ebook, "pdf");
+    check_str("list without", list[1].ebook, "");
+
+    abs_ebook_key("li_1", key, sizeof key);
+    check_int("key differs", strcmp(key, "li_1") != 0, 1);
+    check_str("key to item", abs_key_item(key), "li_1");
+    check_str("audio key", abs_key_item("li_1"), "li_1");
+
+    abs_manifest_ebook_path("A/B", "T: x?", "epub", path, sizeof path);
+    check_str("path", path, "/mnt/ext1/Books/A B - T x.epub");
+    check_int("path is ours", abs_is_ebook_path(path), 1);
+    abs_manifest_ebook_path("", "..", "pdf", path, sizeof path);
+    check_int("odd title stays in the folder", abs_is_ebook_path(path), 1);
+
+    longname[0] = '\0';
+    for (int i = 0; i < 120; i++) strcat(longname, "\xC5\xBE");
+    for (int shift = 0; shift < 2; shift++) {
+        abs_manifest_ebook_path(shift ? "x" : "xy", longname, "epub", path, sizeof path);
+        const char *name = strrchr(path, '/') + 1;
+        size_t n = strlen(name);
+        check_int("fits a file name", n + 5 <= 255, 1);
+        check_int("whole letters", (unsigned char)name[n - 6] == 0xBE, 1);
+        abs_sanitize_component(name, again, sizeof again);
+        check_str("sanitizing again changes nothing", again, name);
+    }
+
+    check_int("outside", abs_is_ebook_path("/mnt/ext1/system/x.epub"), 0);
+    check_int("deeper", abs_is_ebook_path("/mnt/ext1/Books/../x.epub"), 0);
+    check_int("not a book", abs_is_ebook_path("/mnt/ext1/Books/x.sh"), 0);
+    check_int("audio folder", abs_is_ebook_path("/mnt/ext1/Audio Books/x"), 0);
+}
+
 static void test_manifest(void)
 {
     abs_manifest m;
@@ -1124,6 +1181,7 @@ int main(void)
     test_parse_tracks();
     test_download_url();
     test_manifest();
+    test_ebooks();
     test_manifest_dir();
     test_read_position();
     test_position_units();

@@ -1,3 +1,4 @@
+BookReady
 ClearScreen
 ClearTimerByName
 CloseApp

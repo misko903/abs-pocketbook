@@ -100,3 +100,27 @@ int abs_is_book_file(const char *name)
     size_t len = strlen(name);
     return len > 5 && strcmp(name + len - 5, ".part") == 0;
 }
+
+int abs_is_ebook_name(const char *name)
+{
+    static const char *const ext[] = { "epub", "pdf", "mobi", "azw3", "cbr", "cbz" };
+
+    if (name == NULL || name[0] == '.') return 0;
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL) return 0;
+
+    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++) {
+        if (strcasecmp(dot + 1, ext[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+int abs_is_ebook_path(const char *path)
+{
+    static const char root[] = ABS_EBOOK_DIR "/";
+
+    if (path == NULL || strncmp(path, root, sizeof root - 1) != 0) return 0;
+
+    const char *name = path + sizeof root - 1;
+    return strchr(name, '/') == NULL && abs_is_ebook_name(name);
+}
