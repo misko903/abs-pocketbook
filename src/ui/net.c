@@ -12,6 +12,7 @@
 
 #define ABS_HTTP_TIMEOUT_S      30L
 #define ABS_HTTP_CONNECT_TIME_S 15L
+#define ABS_HTTP_FIRST_TRY_S    8L     /* to connect, when there is a second try */
 
 typedef struct {
     abs_http_response *res;
@@ -85,6 +86,46 @@ const char *abs_curl_message(CURLcode rc)
 }
 
 /*
+ * Was the server never reached? Then nothing was sent and any request, not only
+ * a GET, can be sent again.
+ */
+static int never_connected(CURL *curl, CURLcode rc)
+{
+    double connected = 0;
+
+    if (rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT) return 1;
+    if (rc != CURLE_OPERATION_TIMEDOUT) return 0;
+    curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME, &connected);
+    return connected <= 0;
+}
+
+/*
+ * After sleep, or after another app had it, Wi-Fi can report itself connected
+ * while nothing gets through yet. So the first failure gets a second try. Once
+ * the server is known to be away there is just one, or every cover on a page
+ * would wait twice.
+ */
+static CURLcode perform(CURL *curl)
+{
+    static int away;
+
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,
+                     away ? ABS_HTTP_CONNECT_TIME_S : ABS_HTTP_FIRST_TRY_S);
+    CURLcode rc = curl_easy_perform(curl);
+
+    if (!away && never_connected(curl, rc)) {
+        abs_log("no connection: %d (%s), trying again", rc, curl_easy_strerror(rc));
+        int net = NetConnect(NULL);
+        abs_log("NetConnect -> %d", net);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, ABS_HTTP_CONNECT_TIME_S);
+        rc = curl_easy_perform(curl);
+    }
+
+    away = never_connected(curl, rc);
+    return rc == CURLE_OPERATION_TIMEDOUT && away ? CURLE_COULDNT_CONNECT : rc;
+}
+
+/*
  * One request path for every verb, so timeouts, TLS policy, redirect limits
  * and the response cap cannot drift apart between GET and POST.
  */
@@ -133,7 +174,6 @@ static int http_request(const abs_config *cfg, const char *url, const char *body
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, ABS_HTTP_TIMEOUT_S);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, ABS_HTTP_CONNECT_TIME_S);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "AudioPocketShelf");
 
@@ -154,7 +194,7 @@ static int http_request(const abs_config *cfg, const char *url, const char *body
 
     abs_log("%s %s", method ? method : (body ? "POST" : "GET"),
             abs_log_redact_url(url));
-    CURLcode rc = curl_easy_perform(curl);
+    CURLcode rc = perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &res->status);
 
     curl_slist_free_all(headers);

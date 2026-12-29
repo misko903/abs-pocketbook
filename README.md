@@ -7,6 +7,7 @@ not made by the Audiobookshelf project or by PocketBook. What is different here:
 - one package for the older readers and for those with the RK3566 (InkPad One, Verta,
   PocketBook Q),
 - everything can be done with the page keys,
+- follows the dark mode of the reader (firmware 6.8 and newer),
 - updates from inside the app,
 - downloaded books work without Wi-Fi and can be deleted, newer progress on the server is
   not overwritten,

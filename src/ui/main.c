@@ -1015,11 +1015,48 @@ static void draw_libraries_screen(void)
     finish_screen();
 }
 
+/* ----------------------------------------------------------- dark mode -- */
+
+/*
+ * The firmware (6.8 and newer) turns the whole screen dark by itself, but only
+ * for apps that say they can bear it. Older ones do not have these functions, so
+ * they must not be needed to start the program.
+ */
+static void allow_dark_mode(void)
+{
+    void (*set_capability)(int);
+
+    *(void **)&set_capability = dlsym(RTLD_DEFAULT, "IvSetAppCapability");
+    if (set_capability != NULL) set_capability(APP_CAPABILITY_SUPPORT_SCREEN_INVERSION);
+}
+
+static int is_dark(void)
+{
+    static bool (*get_inversion)(void);
+    static int looked;
+
+    if (!looked) {
+        *(void **)&get_inversion = dlsym(RTLD_DEFAULT, "IvGetScreenModeInversion");
+        looked = 1;
+    }
+    return get_inversion != NULL && get_inversion();
+}
+
+static void invert_bitmap(ibitmap *bmp)
+{
+    size_t size = (size_t)bmp->scanline * bmp->height;
+    for (size_t i = 0; i < size; i++) bmp->data[i] = (unsigned char)~bmp->data[i];
+}
+
 /* The cover, or a note in a frame for a book without one (or not loaded yet). */
-static void draw_cover(const ibitmap *cover, int x, int y, int w, int h)
+static void draw_cover(ibitmap *cover, int x, int y, int w, int h)
 {
     if (cover != NULL) {
+        /* A picture must not become a negative: invert what will be inverted. */
+        int dark = is_dark();
+        if (dark) invert_bitmap(cover);
         DrawBitmap(x + (w - cover->width) / 2, y + (h - cover->height) / 2, cover);
+        if (dark) invert_bitmap(cover);
         return;
     }
     int s = w * 9 / 20;
@@ -1245,7 +1282,7 @@ static int big_cover_h(void) { return screen_w * 2 / 5; }
  * author and `count` lines of facts, the last one in black. Empty ones are
  * left out. Returns the y below, where a thin line is drawn.
  */
-static int draw_book_head(const ibitmap *cover, const char *title,
+static int draw_book_head(ibitmap *cover, const char *title,
                           const char *author, char facts[][160], int count)
 {
     int top = header_h + margin;
@@ -2652,7 +2689,6 @@ static void go_back(void)
         draw_current_screen();
         break;
     case SCREEN_DOWNLOADS:
-        if (library_count < 0) { CloseApp(); break; }
         current_screen = SCREEN_LIBRARIES;
         draw_current_screen();
         break;
@@ -3571,6 +3607,7 @@ static int main_handler(int type, int par1, int par2)
     switch (type) {
     case EVT_INIT:
         abs_set_language(currentLang());
+        allow_dark_mode();
         SetPanelType(PANEL_ENABLED);        /* before anything is measured */
         set_geometry();
 
@@ -3608,6 +3645,12 @@ static int main_handler(int type, int par1, int par2)
         SetWeakTimer("abs_confirm", confirm_update_cb, 100);
         break;
     }
+
+    /* Dark mode switched in the panel. The covers have to be drawn again. */
+    case EVT_SCREEN_INVERSION_MODE_CHANGED:
+        if (dialog_open || opening[0] || row_count == 0) FullUpdate();
+        else draw_current_screen();
+        return 1;
 
     case EVT_POINTERUP:
         if (cancel_opening()) return 1;
