@@ -40,7 +40,8 @@ int abs_sha256_file(const char *path, char out[65]);
 int abs_update_install(const char *zip, const char *root, char *error,
                        size_t error_size);
 
-/* The new version runs, so drop the previous one. `dir` is the app's folder. */
+/* The new version runs, so drop the previous one and files no longer packed.
+ * `dir` is the app's folder. */
 void abs_update_confirm(const char *dir);
 
 #endif /* ABS_UPDATE_H */
