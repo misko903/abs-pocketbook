@@ -20,6 +20,7 @@ unsigned long abs_now_ms(void)
 
 void abs_log_init(void)
 {
+    if (access(ABS_OLD_LOG_TRIGGER, F_OK) == 0) rename(ABS_OLD_LOG_TRIGGER, ABS_LOG_TRIGGER);
     enabled = (access(ABS_LOG_TRIGGER, F_OK) == 0);
     if (!enabled) return;
 

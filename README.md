@@ -124,7 +124,7 @@ Audio Books/<Author> - <Title>/                    downloaded audio, where the f
 Verbose logging is off unless a trigger file exists:
 
 ```
-applications/AudioPocketShelf/LOGTRIGGER.TXT   ->   writes abs_client.log
+applications/AudioPocketShelf/LOGTRIGGER       ->   writes abs_client.log
 ```
 
 ## Requirements

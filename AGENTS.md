@@ -93,6 +93,11 @@ screen.
 `system/config/global.cfg`), consumed before applications see it. No key event arrives.
 The mitigation is state restore, so the exit is lossless.
 
+**Nothing that looks like a document.** The library lists every document on the storage as a
+new book, `applications/` included. The app must not install or write a `.txt`, `.html`,
+`.pdf`, `.zip` and so on; only the e-books the user downloads. `scripts/package.sh` refuses
+such a package.
+
 ## The firmware's audiobook database
 
 `/mnt/ext1/system/config/audiobooks/audiobooks.db`, read-only, via `src/ui/pbdb.c`.
