@@ -3187,9 +3187,6 @@ static void check_update_cb(void)
 /* Running this far means the version works; the previous one can go. */
 static void confirm_update_cb(void)
 {
-    /* Packed up to 1.4.1. The library of the reader showed the text as a book. */
-    unlink(ABS_APP_DIR "/miniz-LICENSE.txt");
-    unlink(ABS_APP_DIR "/README.md");
     abs_update_confirm(ABS_APP_DIR);
 }
 

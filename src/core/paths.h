@@ -13,7 +13,7 @@
 #define ABS_LOG_PATH    ABS_APP_DIR "/abs_client.log"
 /* Presence of this file turns on verbose logging (OPDSClient convention). */
 #define ABS_LOG_TRIGGER ABS_APP_DIR "/LOGTRIGGER"
-/* Up to 1.4.1. The library of the reader lists every .txt as a book. */
+/* Up to 1.4.2. The library of the reader lists every .txt as a book. */
 #define ABS_OLD_LOG_TRIGGER ABS_APP_DIR "/LOGTRIGGER.TXT"
 
 /*

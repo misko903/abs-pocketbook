@@ -116,9 +116,11 @@ int main(void)
     CHECK(has("applications/AudioPocketShelf/lang/xx.txt", "text") &&
           has("applications/AudioPocketShelf/lang/xx.txt.new", NULL));
     CHECK(has("applications/AudioPocketShelf/update.pending", ""));
+    put("applications/AudioPocketShelf/miniz-LICENSE.txt", "MIT");
     abs_update_confirm(in("applications/AudioPocketShelf"));
     CHECK(has("applications/AudioPocketShelf/audiopocketshelf.old", NULL) &&
-          has("applications/AudioPocketShelf/update.pending", NULL));
+          has("applications/AudioPocketShelf/update.pending", NULL) &&
+          has("applications/AudioPocketShelf/miniz-LICENSE.txt", NULL));
 
     /* refused packages change nothing */
     pack("applications/../system/x", "three");

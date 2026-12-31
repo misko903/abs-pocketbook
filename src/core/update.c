@@ -277,7 +277,9 @@ void abs_update_confirm(const char *directory)
     static const char *const names[] = {
         "update.pending", "update.tried", "audiopocketshelf.old",
         "audiopocketshelf-allwinner.old",
-        "audiopocketshelf-rk3566.old"}; /* in this order */
+        "audiopocketshelf-rk3566.old", /* in this order */
+        /* packed up to 1.4.1; the reader can take a .txt for a book */
+        "miniz-LICENSE.txt"};
     char path[PATH_SIZE];
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
         snprintf(path, sizeof path, "%s/%s", directory, names[i]);
