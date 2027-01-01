@@ -97,6 +97,15 @@ int main(void)
         "\",\"browser_download_url\":\"https://example.com/audiopocketshelf.zip\"}]}]",
         &r));
 
+    /* the name the repository is going to have, and one that only starts like it */
+#define AT(repo)                                                                                   \
+    "[{\"tag_name\":\"v2\",\"assets\":[{\"name\":\"audiopocketshelf.zip\",\"digest\":"               \
+    "\"sha256:" SHA "\",\"browser_download_url\":\"https://github.com/misko903/" repo              \
+    "/releases/download/v2/audiopocketshelf.zip\"}]}]"
+    CHECK(abs_newest_release(AT("audiopocketshelf"), &r) &&
+          strstr(r.url, "misko903/audiopocketshelf/"));
+    CHECK(!abs_newest_release(AT("audiopocketshelf-other"), &r));
+
     CHECK(mkdtemp(root));
     char sha[65], error[200];
     put("a", "abc");
