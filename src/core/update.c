@@ -16,7 +16,11 @@
 #define PACKAGE "audiopocketshelf.zip"
 #define PROGRAM "applications/AudioPocketShelf/audiopocketshelf"
 #define TOP "applications/"
-#define HOST "https://github.com/misko903/abs-pocketbook/"
+
+/* The repository is going to be renamed from the first name to the second. GitHub
+ * redirects the old addresses, but lists the releases under the new one. */
+static const char *const HOSTS[] = {"https://github.com/misko903/abs-pocketbook/",
+                                    "https://github.com/misko903/audiopocketshelf/"};
 
 /* PROGRAM is a script that starts one of the others, see assets/choose.sh. */
 static const char *const PROGRAMS[] = {PROGRAM, PROGRAM "-allwinner",
@@ -42,6 +46,13 @@ static const char *text(const cJSON *o, const char *name)
     return s ? s : "";
 }
 
+static bool our_address(const char *url)
+{
+    for (size_t i = 0; i < sizeof HOSTS / sizeof *HOSTS; i++)
+        if (!strncmp(url, HOSTS[i], strlen(HOSTS[i]))) return true;
+    return false;
+}
+
 int abs_newest_release(const char *json, abs_release *out)
 {
     cJSON *all = cJSON_Parse(json);
@@ -60,7 +71,7 @@ int abs_newest_release(const char *json, abs_release *out)
             const char *url = text(a, "browser_download_url"),
                        *digest = text(a, "digest");
             /* without a digest the download could not be checked */
-            if (strcmp(text(a, "name"), PACKAGE) || strncmp(url, HOST, strlen(HOST)) ||
+            if (strcmp(text(a, "name"), PACKAGE) || !our_address(url) ||
                 strlen(url) >= sizeof out->url || strncmp(digest, "sha256:", 7) ||
                 strlen(digest) != 7 + 64)
                 continue;
